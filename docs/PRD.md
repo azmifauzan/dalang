@@ -322,6 +322,7 @@ Each phase must be useful on its own before the next one starts.
 | v0.15 | Reliability and parity: fatal provider errors fail fast, restart recovery, session protocol replay, waiting view, room and web parity, merge conflicts handled, structured questions, commands while busy, result summary, continue fixing after a failed review | B1, B6 to B8, B12, and B16 to B22 are closed with tests that failed before the fix, R1 follows the T3 Code design, and typecheck, tests, and build pass | Released in v0.15.1 (0.15.0 was not published on its own). Reviewed 30 Nov 2026; see the review under v0.15.1 |
 | v0.15.1 | Context between tasks: shared decisions and findings, research before editing for medium and high tasks, handoff notes when a task stops | Later tasks receive the earlier tasks' decisions; fewer fix rounds and file re-reads than the v0.15 baseline, measured with P4 | Released in v0.15.1. Works with live agents. The comparison with the v0.15 baseline is the evaluation after the v0.16 run (decided 30 Nov 2026) |
 | v0.16 | Speed: per-project events, output hub, paged history, block-wise streaming | Recordings show improvement over the baseline; render and payload budgets pass | Planned |
+| v0.16.1 | Question queue and prompt answers: one queue in order of arrival, a response as soon as a decision is stored, no silently replaced question | With two questions waiting while an integration check runs, the second can be answered, in the room and the web UI; an answer never applies to another question | Planned |
 | v0.17 | Agent tools: DALANG browser, browser evidence at the gate, per-project MCP allowlist | An executor tests a dev server in the browser on all three providers, and Gate 2 shows the evidence | Planned |
 | v0.18, v0.19 | Telegram bridge, then Slack bridge | See [the chat app plan](#v012-v013-v018-v019-terminal-room-auto-and-chat-apps) | Planned |
 
@@ -1268,6 +1269,37 @@ Done when: recordings (not estimates) show improvement over the K1 baseline, `tu
 | 3 | K3 | Stream view: Markdown rendered per block with only the last block re-parsed; live text for executor runs; live Codex command output; Stop held until the turn has started |
 | 4 | K4 | Composer: a paste of 32 KiB or more becomes an attachment; drafts saved per session |
 | 5 | K5 | Long-lived CLI processes for Ask and Lead turns, only if K1 meets D9 |
+
+#### v0.16.1: question queue and prompt answers (planned 30 Nov 2026)
+
+Status: planned with the user on 30 Nov 2026, not started. Starts after the v0.16 run, which edits the same room files.
+
+Why: the user often has to answer a question more than once. Found while v0.16 ran on v0.15.1, from its session in the database (read-only), the code, and a room screen test on a separate copy of the repository. Keystrokes are not recorded, so what was on screen at each answer is not known.
+
+| # | Problem | Evidence |
+| --- | --- | --- |
+| B34 | The server answers a decision only after all follow-on work, and meanwhile the room refuses answers. A merge returns after the integration check; the task is already `done`, so the next question replaces the merge box at once. `y` to it is refused with "Still waiting for the Lead response", although nothing waits for the Lead | Reproduced in a room screen test: the first `y` merged, a second box showed while the request was open, the second `y` never reached the server, and the kept draft worked only after the request returned. In the v0.16 run the checks after two approved merges ran 106 s and 50 s. Also in that run, after a question about extra files was answered, a second `y` 2 s later went to the Lead as a chat message and used a Lead turn |
+| B35 | `n` to a merge, continue, plan, brief, or Quick question only writes a note: the same box stays, and every question behind it is hidden. "N more waiting" counts only questions of the same kind | From the code |
+| B36 | A question with a higher priority replaces the one on screen, so a `y` typed for the earlier one can approve a merge | From the code; not seen in a run |
+| B37 | A Lead question is marked answered before the Lead turn that uses the answer. If that turn fails, answering again is refused as already answered | From the code; not seen in a run |
+| B38 | The room waits for each response with Node's `fetch`, which gives up when no response headers arrive within its default limit (about 300 s). A response that waits for an integration check (up to 900 s) or a long Lead turn can show as failed while the server goes on | From the code and Node's default; not seen in a run (longest turn seen: 208 s) |
+
+Decided with the user: questions are answered in the order they arrived. No kind goes ahead of another.
+
+| Order | Item | Scope |
+| --- | --- | --- |
+| 1 | Q1 | The server responds as soon as the decision is checked and stored (B34, B38). Merge follow-up (integration check, push, pull request, starting the next tasks, supervision), plan generation, and the Lead turn after an answer run afterwards and report through events and chat messages. The order of that work stays: for example, the queue still continues after the integration check. A failure in it is reported in the chat |
+| 2 | Q6 | A Lead question opens again when the turn that should use its answer fails, with the reason (B37) |
+| 3 | Q2 | One queue for every kind of question, in order of arrival (B35, B36). The arrival time comes from stored data, so every room and browser tab shows the same order, also after a restart. The box shows its position ("1 of 3"), the next two questions in one line, and "+N more" |
+| 4 | Q4 | The question on screen is never replaced by a newer one: new questions join the end. An answer carries the identity of the question it was typed for, and the server refuses it when that question no longer waits (B36) |
+| 5 | Q3 | An answered box is replaced at once by a status line, such as "Merge [id]: yes, running the integration check" with the elapsed time, until the work ends; a failure turns it into an error. The next question can be answered meanwhile (B34) |
+| 6 | Q5 | `n` means later: the question moves to the end of the queue and the next one shows (B35). Discarding work stays `/reject`. When every waiting question has been put off, the box closes, the header says how many wait, and a command opens the queue again. Questions where `n` already means a final choice (allowing extra files, the worktree setup) keep that meaning, and the box says so |
+| 7 | Q7 | `y` or `n` with no question on screen is not sent to the Lead; the room says that nothing is waiting (B34) |
+| 8 | Q8 | The web UI uses the same queue, order, status lines, and rules (D3). Its approval buttons are checked for B34 to B36 first; they were not examined |
+
+Done when: B34 to B38 each have a test that fails before the fix; with two questions waiting while an integration check runs, the second can be answered in a room in a real terminal and in the web UI; an answer typed for one question is never applied to another; and typecheck, tests, and build pass. D2 and the parity rules of v0.15 apply.
+
+Not in this phase: changing which actions need approval, and answering several questions in one reply.
 
 #### v0.17: agent tools
 
