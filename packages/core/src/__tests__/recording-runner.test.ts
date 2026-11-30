@@ -1241,6 +1241,141 @@ describe('offline latency comparison', () => {
     expect(agyCancelled.startup_initialize).toEqual({ n: 0, p50_ms: null, max_ms: null });
   });
 
+  it('does not misclassify turns whose prompt text contains probe flags or commands, while still labeling real probes', () => {
+    const turnFixtures = [
+      {
+        provider: 'claude-code',
+        args: ['-p', 'explain --version'],
+        stdoutLines: [
+          '{"type":"system","subtype":"init","session_id":"c-probe-str-1"}',
+          '{"type":"result","subtype":"success","session_id":"c-probe-str-1","result":"Explained."}',
+        ],
+        stdoutTimesMs: [12, 42],
+        firstStdoutMs: 12,
+        durationMs: 50,
+        exitCode: 0,
+      },
+      {
+        provider: 'claude-code',
+        args: ['-p', 'check auth status, /usage, --bare, and --resume', '--output-format', 'stream-json'],
+        stdoutLines: [
+          '{"type":"system","subtype":"init","session_id":"c-probe-str-2"}',
+          '{"type":"result","subtype":"success","session_id":"c-probe-str-2","result":"Checked."}',
+        ],
+        stdoutTimesMs: [14, 44],
+        firstStdoutMs: 14,
+        durationMs: 52,
+        exitCode: 0,
+      },
+      {
+        provider: 'claude-code',
+        args: ['-p', '--output-format', 'stream-json', '--', '--version'],
+        stdoutLines: [
+          '{"type":"system","subtype":"init","session_id":"c-probe-str-3"}',
+          '{"type":"result","subtype":"success","session_id":"c-probe-str-3","result":"Handled."}',
+        ],
+        stdoutTimesMs: [16, 46],
+        firstStdoutMs: 16,
+        durationMs: 54,
+        exitCode: 0,
+      },
+      {
+        provider: 'codex',
+        args: ['exec', '--json', 'explain --version, login status, debug models, /usage, --bare'],
+        stdoutLines: [
+          '{"type":"thread.started","thread_id":"t-probe-str-1"}',
+          '{"type":"item.completed","item":{"type":"agent_message","text":"Done."}}',
+        ],
+        stdoutTimesMs: [20, 60],
+        firstStdoutMs: 20,
+        durationMs: 70,
+        exitCode: 0,
+      },
+      {
+        provider: 'codex',
+        args: ['exec', '--json', 'resume'],
+        stdoutLines: [
+          '{"type":"thread.started","thread_id":"t-probe-str-2"}',
+          '{"type":"item.completed","item":{"type":"agent_message","text":"Done."}}',
+        ],
+        stdoutTimesMs: [22, 62],
+        firstStdoutMs: 22,
+        durationMs: 72,
+        exitCode: 0,
+      },
+      {
+        provider: 'antigravity',
+        args: ['--output-format', 'stream-json', '-p=explain --version, /usage, models, --bare, --conversation'],
+        stdoutLines: ['{"type":"message","role":"assistant","text":"Explained."}'],
+        stdoutTimesMs: [30],
+        firstStdoutMs: 30,
+        durationMs: 40,
+        exitCode: 0,
+      },
+    ];
+
+    const probeFixtures = [
+      { provider: 'claude-code', args: ['--version'], exitCode: 0, durationMs: 5 },
+      { provider: 'claude-code', args: ['auth', 'status'], exitCode: 0, durationMs: 5 },
+      { provider: 'claude-code', args: ['-p', '/usage', '--no-session-persistence'], exitCode: 0, durationMs: 5 },
+      { provider: 'claude-code', args: ['-p', '--bare', '--no-session-persistence', '--input-format', 'stream-json'], exitCode: 0, durationMs: 5 },
+      { provider: 'codex', args: ['--version'], exitCode: 0, durationMs: 5 },
+      { provider: 'codex', args: ['login', 'status'], exitCode: 0, durationMs: 5 },
+      { provider: 'codex', args: ['debug', 'models'], exitCode: 0, durationMs: 5 },
+      {
+        provider: 'codex',
+        args: ['app-server'],
+        stdinWrites: [
+          { atMs: 1, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { atMs: 2, data: '{"jsonrpc":"2.0","id":2,"method":"account/rateLimits/read","params":{}}\n' },
+        ],
+        exitCode: 0,
+        durationMs: 5,
+      },
+      { provider: 'antigravity', args: ['--version'], exitCode: 0, durationMs: 5 },
+      { provider: 'antigravity', args: ['models'], exitCode: 0, durationMs: 5 },
+      { provider: 'antigravity', args: ['-p=/usage', '--output-format', 'json'], exitCode: 0, durationMs: 5 },
+    ];
+
+    for (const turn of turnFixtures) {
+      expect(isTurnRecording(turn)).toBe(true);
+    }
+    for (const probe of probeFixtures) {
+      expect(isTurnRecording(probe)).toBe(false);
+    }
+
+    const groups = measureRecordings([...turnFixtures, ...probeFixtures]);
+    const claudeSuccess = groups.find((g) => g.provider === 'claude-code' && g.status === 'success')!;
+    expect(claudeSuccess).toMatchObject({
+      turn: 'first',
+      samples: 3,
+      first_output: { n: 3, p50_ms: 14, max_ms: 16 },
+      first_answer: { n: 3, p50_ms: 44, max_ms: 46 },
+      total: { n: 3, p50_ms: 52, max_ms: 54 },
+    });
+
+    const codexSuccess = groups.find((g) => g.provider === 'codex' && g.status === 'success')!;
+    expect(codexSuccess).toMatchObject({
+      turn: 'first',
+      samples: 2,
+      first_output: { n: 2, p50_ms: 22, max_ms: 22 },
+      first_answer: { n: 2, p50_ms: 62, max_ms: 62 },
+      total: { n: 2, p50_ms: 72, max_ms: 72 },
+    });
+
+    const agySuccess = groups.find((g) => g.provider === 'antigravity' && g.status === 'success')!;
+    expect(agySuccess).toMatchObject({
+      turn: 'first',
+      samples: 1,
+      first_output: { n: 1, p50_ms: 30, max_ms: 30 },
+      first_token: { n: 1, p50_ms: 30, max_ms: 30 },
+      total: { n: 1, p50_ms: 40, max_ms: 40 },
+    });
+
+    const probeCount = groups.filter((g) => g.status === 'probe').reduce((sum, g) => sum + g.samples, 0);
+    expect(probeCount).toBe(probeFixtures.length);
+  });
+
   it('handles empty directories and rejects missing or non-directory measure arguments cleanly', () => {
     const emptyReport = compareRecordings([], []);
     expect(emptyReport.baseline.coverage.total_files).toBe(0);

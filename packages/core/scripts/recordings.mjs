@@ -33,25 +33,6 @@ function recordingLabel(recording) {
   return 'recording';
 }
 
-function collectRawStdinText(recording) {
-  if (Array.isArray(recording?.events) && recording.events.length > 0) {
-    return recording.events
-      .filter((event) => event && event.direction === 'stdin' && typeof event.data === 'string')
-      .map((event) => event.data)
-      .join('');
-  }
-  if (Array.isArray(recording?.stdinWrites) && recording.stdinWrites.length > 0) {
-    return recording.stdinWrites
-      .filter((write) => write && typeof write.data === 'string')
-      .map((write) => write.data)
-      .join('');
-  }
-  if (typeof recording?.stdinData === 'string') {
-    return recording.stdinData;
-  }
-  return '';
-}
-
 /**
  * Reassembles chunked stdin writes into complete newline-delimited frames.
  * A frame inherits the `atMs` of the write chunk that completed it (never fabricating a missing timestamp).
@@ -91,18 +72,178 @@ export function reassembleStdinWrites(rawWrites) {
   return frames;
 }
 
+const OPTION_FLAG_TOKEN = /^--?[a-zA-Z0-9][a-zA-Z0-9_-]*(?:=.*)?$/;
+
+const VALUE_FLAGS_BY_PROVIDER = {
+  'claude-code': new Set([
+    '--input-format',
+    '--output-format',
+    '--setting-sources',
+    '--permission-mode',
+    '--resume',
+    '-r',
+    '--model',
+    '--effort',
+    '--mcp-config',
+    '--max-turns',
+    '--append-system-prompt',
+    '--system-prompt',
+    '--allowedTools',
+    '--disallowedTools',
+    '--add-dir',
+  ]),
+  codex: new Set([
+    '-c',
+    '--config',
+    '-m',
+    '--model',
+    '-o',
+    '--output-last-message',
+    '-s',
+    '--sandbox',
+    '-i',
+    '--image',
+    '--output-schema',
+    '-C',
+    '--cd',
+    '-p',
+    '--profile',
+  ]),
+  antigravity: new Set([
+    '--output-format',
+    '--mode',
+    '--conversation',
+    '--model',
+    '--effort',
+    '--settings',
+  ]),
+};
+
+const COMMON_VALUE_FLAGS = new Set([
+  '--input-format',
+  '--output-format',
+  '--setting-sources',
+  '--permission-mode',
+  '--resume',
+  '--model',
+  '--effort',
+  '--mcp-config',
+  '--mode',
+  '--conversation',
+  '--settings',
+  '-c',
+  '--config',
+  '-m',
+  '-o',
+  '--image',
+]);
+
+function parseCliArgs(provider, rawArgs) {
+  const args = Array.isArray(rawArgs) ? rawArgs.filter((a) => typeof a === 'string') : [];
+  const valueFlags = VALUE_FLAGS_BY_PROVIDER[provider] ?? COMMON_VALUE_FLAGS;
+  const supportsPrintPrompt = provider !== 'codex';
+  const flags = new Set();
+  const positionals = [];
+  let promptValue = null;
+  let afterDoubleDash = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (afterDoubleDash) {
+      positionals.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      afterDoubleDash = true;
+      continue;
+    }
+    if (supportsPrintPrompt && (arg.startsWith('-p=') || arg.startsWith('--print='))) {
+      const eq = arg.indexOf('=');
+      flags.add(arg.slice(0, eq));
+      promptValue = arg.slice(eq + 1);
+      continue;
+    }
+    if (supportsPrintPrompt && (arg === '-p' || arg === '--print')) {
+      flags.add(arg);
+      const next = args[i + 1];
+      if (next !== undefined && next !== '--' && !OPTION_FLAG_TOKEN.test(next)) {
+        promptValue = next;
+        i += 1;
+      }
+      continue;
+    }
+    if (OPTION_FLAG_TOKEN.test(arg)) {
+      const eq = arg.indexOf('=');
+      const flagName = eq >= 0 ? arg.slice(0, eq) : arg;
+      flags.add(flagName);
+      if (eq < 0 && valueFlags.has(flagName) && i + 1 < args.length) {
+        i += 1;
+      }
+      continue;
+    }
+    positionals.push(arg);
+  }
+
+  return { args, flags, positionals, promptValue };
+}
+
+function collectStdinMethods(recording) {
+  const writes = Array.isArray(recording?.events)
+    ? recording.events.filter((e) => e && e.direction === 'stdin')
+    : Array.isArray(recording?.stdinWrites) && recording.stdinWrites.length > 0
+      ? recording.stdinWrites
+      : typeof recording?.stdinData === 'string' && recording.stdinData.trim().length > 0
+        ? [{ data: recording.stdinData }]
+        : [];
+  return reassembleStdinWrites(writes)
+    .map((w) => parseFrame(w.data))
+    .filter((f) => Boolean(f) && typeof f === 'object' && !Array.isArray(f) && typeof f.method === 'string')
+    .map((f) => f.method);
+}
+
 // Health checks (version, models, auth, usage, codex rate-limit probes) are short probes, not turns.
 export function isTurnRecording(recording) {
-  const args = Array.isArray(recording?.args) ? recording.args : [];
-  if (/--version|^models$|auth status|login status|debug models|\/usage|--bare/.test(args.join(' '))) {
+  const provider = typeof recording?.provider === 'string' ? recording.provider : '';
+  const { flags, positionals, promptValue } = parseCliArgs(provider, recording?.args);
+  const hasPrintFlag = flags.has('-p') || flags.has('--print');
+
+  if (flags.has('--version') || flags.has('--bare')) {
     return false;
   }
-  if (recording?.provider === 'codex' && args[0] === 'app-server') {
-    const stdinText = collectRawStdinText(recording);
-    if (stdinText.includes('account/rateLimits/read') && !/thread\/(start|resume)/.test(stdinText)) {
+
+  if (promptValue !== null && promptValue.trim() === '/usage') {
+    return false;
+  }
+  if (hasPrintFlag && promptValue === null && positionals.length === 1 && positionals[0].trim() === '/usage') {
+    return false;
+  }
+
+  if (!hasPrintFlag) {
+    if (positionals.length === 1 && positionals[0] === 'models') {
+      return false;
+    }
+    if (positionals[0] === 'auth' && positionals[1] === 'status') {
+      return false;
+    }
+    if (positionals[0] === 'login' && positionals[1] === 'status') {
+      return false;
+    }
+    if (positionals[0] === 'debug' && positionals[1] === 'models') {
       return false;
     }
   }
+
+  if (provider === 'codex' && positionals[0] === 'app-server') {
+    const methods = collectStdinMethods(recording);
+    if (
+      methods.includes('account/rateLimits/read') &&
+      !methods.includes('thread/start') &&
+      !methods.includes('thread/resume')
+    ) {
+      return false;
+    }
+  }
+
   return true;
 }
 
@@ -645,18 +786,22 @@ function classifyTurn(recording, provider, stdinFrames) {
   if (methods.some((m) => SESSION_RESUME_METHODS.has(m))) return 'resumed';
   if (methods.some((m) => SESSION_START_METHODS.has(m))) return 'first';
 
-  const args = Array.isArray(recording.args) ? recording.args.filter((a) => typeof a === 'string') : [];
+  const { args, flags, positionals } = parseCliArgs(provider, recording.args);
   if (args.length === 0) return 'unknown';
 
   if (provider === 'claude-code') {
-    if (args.some((a) => a === '--resume' || a.startsWith('--resume='))) return 'resumed';
-    if (args.includes('-p') || args.includes('--output-format') || args.includes('--input-format')) return 'first';
+    if (flags.has('--resume') || flags.has('-r')) return 'resumed';
+    if (flags.has('-p') || flags.has('--print') || flags.has('--output-format') || flags.has('--input-format')) {
+      return 'first';
+    }
   } else if (provider === 'codex') {
-    if (args[0] === 'exec' && args[1] === 'resume') return 'resumed';
-    if (args[0] === 'exec') return 'first';
+    if (positionals[0] === 'exec') {
+      const execIndex = args.indexOf('exec');
+      return args[execIndex + 1] === 'resume' ? 'resumed' : 'first';
+    }
   } else if (provider === 'antigravity') {
-    if (args.some((a) => a === '--conversation' || a.startsWith('--conversation='))) return 'resumed';
-    if (args[0] !== 'acp' && (args.includes('--output-format') || args.some((a) => a.startsWith('-p=')))) {
+    if (flags.has('--conversation')) return 'resumed';
+    if (positionals[0] !== 'acp' && (flags.has('--output-format') || flags.has('-p') || flags.has('--print'))) {
       return 'first';
     }
   }
