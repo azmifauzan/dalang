@@ -68,6 +68,7 @@ export interface ConnectEventsOptions {
   baseDelayMs?: number;
   maxDelayMs?: number;
   onAuthRequired?: () => void;
+  onSocketReady?: (send: (command: object) => void) => void;
 }
 
 export interface ChatResponseDTO {
@@ -830,6 +831,9 @@ export class RoomApiClient {
       const onOpen = () => {
         if (closed || current !== socket) return;
         reconnectAttempt = 0;
+        options?.onSocketReady?.((command) => {
+          if (current === socket && current.readyState === WebSocket.OPEN) current.send(JSON.stringify(command));
+        });
         onStatus?.(true);
       };
 
@@ -838,7 +842,11 @@ export class RoomApiClient {
         try {
           const text = typeof msg.data === 'string' ? msg.data : String(msg.data);
           const parsed = JSON.parse(text) as ServerEvent;
-          if (parsed && typeof parsed.type === 'string') {
+          if (parsed?.type === 'run.output' && Array.isArray(parsed.lines)) {
+            for (const line of parsed.lines) {
+              if (typeof line === 'string') onEvent({ ...parsed, type: 'run.log', line });
+            }
+          } else if (parsed && typeof parsed.type === 'string') {
             onEvent(parsed);
           }
         } catch {

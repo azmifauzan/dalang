@@ -416,6 +416,26 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       });
   };
 
+  const wsSocketRef = useRef<WebSocket | null>(null);
+  const wsProjectRef = useRef(activeProjectId);
+  wsProjectRef.current = activeProjectId;
+  const wsRunsRef = useRef<string[]>([]);
+  wsRunsRef.current = executionQuery.data?.execution?.projectId === activeProjectId
+    ? (executionQuery.data.execution.activeRuns ?? []).map((run) => run.id) : [];
+  useEffect(() => {
+    const socket = wsSocketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify(activeProjectId ? { type: 'project.subscribe', projectId: activeProjectId } : { type: 'project.unsubscribe' }));
+      for (const runId of wsRunsRef.current) socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+    }
+  }, [activeProjectId]);
+  useEffect(() => {
+    const socket = wsSocketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      for (const runId of wsRunsRef.current) socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+    }
+  }, [executionQuery.data, activeProjectId]);
+
   // Persist pending reload across project switches while disconnected so the replacement socket still reloads active state.
   const wsNeedsReloadRef = useRef(false);
 
@@ -453,16 +473,16 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       void qc.invalidateQueries({ queryKey: ['statistics'] });
       void qc.invalidateQueries({ queryKey: ['automations'] });
       void qc.invalidateQueries({ queryKey: ['automation-runs'] });
-      if (activeProjectId) {
-        void qc.invalidateQueries({ queryKey: ['sessions', activeProjectId] });
-        void qc.invalidateQueries({ queryKey: ['session-detail', activeProjectId] });
-        void qc.invalidateQueries({ queryKey: ['discuss', activeProjectId] });
-        void qc.invalidateQueries({ queryKey: ['briefs', activeProjectId] });
-        void qc.invalidateQueries({ queryKey: ['plan', activeProjectId] });
-        void qc.invalidateQueries({ queryKey: ['execution', activeProjectId] });
-        void qc.invalidateQueries({ queryKey: ['guard', activeProjectId] });
-        void qc.invalidateQueries({ queryKey: ['task-diff', activeProjectId] });
-        void qc.invalidateQueries({ queryKey: ['run-log', activeProjectId] });
+      if (wsProjectRef.current) {
+        void qc.invalidateQueries({ queryKey: ['sessions', wsProjectRef.current] });
+        void qc.invalidateQueries({ queryKey: ['session-detail', wsProjectRef.current] });
+        void qc.invalidateQueries({ queryKey: ['discuss', wsProjectRef.current] });
+        void qc.invalidateQueries({ queryKey: ['briefs', wsProjectRef.current] });
+        void qc.invalidateQueries({ queryKey: ['plan', wsProjectRef.current] });
+        void qc.invalidateQueries({ queryKey: ['execution', wsProjectRef.current] });
+        void qc.invalidateQueries({ queryKey: ['guard', wsProjectRef.current] });
+        void qc.invalidateQueries({ queryKey: ['task-diff', wsProjectRef.current] });
+        void qc.invalidateQueries({ queryKey: ['run-log', wsProjectRef.current] });
       }
     };
 
@@ -494,10 +514,15 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       }
 
       ws = socket;
+      wsSocketRef.current = socket;
 
       const onOpen = () => {
         if (closedByEffect || socket !== ws) return;
         reconnectAttempt = 0;
+        if (wsProjectRef.current) {
+          socket.send(JSON.stringify({ type: 'project.subscribe', projectId: wsProjectRef.current }));
+          for (const runId of wsRunsRef.current) socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+        }
         if (wsNeedsReloadRef.current) {
           wsNeedsReloadRef.current = false;
           reloadActiveState();
@@ -509,6 +534,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
         detachSocket?.();
         detachSocket = null;
         ws = null;
+        if (wsSocketRef.current === socket) wsSocketRef.current = null;
         wsNeedsReloadRef.current = true;
         resetTransientLiveState();
         void qc.invalidateQueries({ queryKey: ['auth-status'] });
@@ -537,6 +563,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             profileName?: string;
             provider?: string;
             line?: string;
+            lines?: string[];
             text?: string;
             reset?: boolean;
             phase?: string;
@@ -550,7 +577,8 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             startedAt?: string;
           };
 
-          if (msg.type === 'lead.turn_started' && msg.projectId === activeProjectId) {
+          if (msg.projectId && msg.projectId !== wsProjectRef.current) return;
+          if (msg.type === 'lead.turn_started' && msg.projectId === wsProjectRef.current) {
             if (msg.sessionId) {
               setNewestLiveSessionId(msg.sessionId);
               setLiveBySession((prev) => ({
@@ -559,7 +587,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
               }));
             }
             qc.invalidateQueries({ queryKey: ['statistics'] });
-          } else if (msg.type === 'lead.text' && msg.projectId === activeProjectId && typeof msg.text === 'string') {
+          } else if (msg.type === 'lead.text' && msg.projectId === wsProjectRef.current && typeof msg.text === 'string') {
             if (msg.sessionId) {
               setNewestLiveSessionId(msg.sessionId);
               setLiveBySession((prev) => {
@@ -573,7 +601,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
                 };
               });
             }
-          } else if (msg.type === 'turn.progress' && msg.projectId === activeProjectId && msg.sessionId) {
+          } else if (msg.type === 'turn.progress' && msg.projectId === wsProjectRef.current && msg.sessionId) {
             const progress = msg as unknown as import('@dalang/shared').TurnProgressEventPayload;
             if (msg.role !== 'lead' && msg.runId) {
               setRunTurnsByRunId((prev) => ({
@@ -598,7 +626,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             qc.invalidateQueries({ queryKey: ['discuss', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['session-detail', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['sessions', msg.projectId] });
-          } else if (msg.type === 'lead.log' && msg.projectId === activeProjectId && msg.line) {
+          } else if (msg.type === 'lead.log' && msg.projectId === wsProjectRef.current && msg.line) {
             if (msg.sessionId) {
               setLiveBySession((prev) => {
                 const current = prev[msg.sessionId!] ?? { logs: [], turn: EMPTY_LIVE_TURN };
@@ -643,6 +671,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             qc.invalidateQueries({ queryKey: ['sessions', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['projects'] });
           } else if (msg.type === 'run.started' && msg.projectId && msg.runId) {
+            socket.send(JSON.stringify({ type: 'run.subscribe', runId: msg.runId }));
             const provider = msg.provider as ProviderId | undefined;
             const profileName = msg.profileName ?? 'executor';
             runMetaByRunIdRef.current[msg.runId] = {
@@ -666,23 +695,25 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             qc.invalidateQueries({ queryKey: ['sessions', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['providers-status'] });
             qc.invalidateQueries({ queryKey: ['statistics'] });
-          } else if (msg.type === 'run.log' && msg.projectId && msg.runId && msg.line) {
+          } else if (msg.type === 'run.output' && msg.projectId && msg.runId && Array.isArray(msg.lines)) {
+            const lines = msg.lines.filter((line): line is string => typeof line === 'string');
             setRunLogsByRunId((prev) => ({
               ...prev,
-              [msg.runId!]: [...(prev[msg.runId!] ?? []).slice(-300), msg.line!],
+              [msg.runId!]: [...(msg.reset ? [] : prev[msg.runId!] ?? []), ...lines].slice(-300),
             }));
             const meta = runMetaByRunIdRef.current[msg.runId];
-            const parsed = parseRunLogActivity(msg.line, {
-              projectId: msg.projectId,
-              taskId: msg.taskId ?? meta?.taskId ?? '',
-              profileName: meta?.profileName ?? 'executor',
-              provider: meta?.provider,
-            });
-            if (parsed) {
-              pushActivity(msg.projectId, parsed);
+            for (const line of lines) {
+              const parsed = parseRunLogActivity(line, {
+                projectId: msg.projectId,
+                taskId: msg.taskId ?? meta?.taskId ?? '',
+                profileName: meta?.profileName ?? 'executor',
+                provider: meta?.provider,
+              });
+              if (parsed) pushActivity(msg.projectId, parsed);
             }
           } else if (msg.type === 'run.finished' && msg.projectId) {
             if (msg.runId) {
+              socket.send(JSON.stringify({ type: 'run.unsubscribe', runId: msg.runId }));
               setRunTurnsByRunId(({ [msg.runId!]: _finished, ...rest }) => rest);
             }
             refreshUsageAfterRun();
@@ -711,8 +742,8 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
           } else if (msg.type === 'provider.updated') {
             qc.invalidateQueries({ queryKey: ['providers-status'] });
             qc.invalidateQueries({ queryKey: ['statistics'] });
-            if (activeProjectId) {
-              qc.invalidateQueries({ queryKey: ['execution', activeProjectId] });
+            if (wsProjectRef.current) {
+              qc.invalidateQueries({ queryKey: ['execution', wsProjectRef.current] });
             }
           } else if (msg.type === 'review.finished' && msg.projectId) {
             pushActivity(msg.projectId, {
@@ -807,6 +838,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       detachSocket?.();
       detachSocket = null;
       if (ws) {
+        if (wsSocketRef.current === ws) wsSocketRef.current = null;
         try {
           ws.close();
         } catch {
@@ -850,7 +882,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       window.removeEventListener('pageshow', onPageShow);
       closeCurrentSocket();
     };
-  }, [activeProjectId, authEnabled, qc]);
+  }, [authEnabled, qc]);
 
   useEffect(() => {
     const base = activeProject ? `${activeProject.name} · DALANG` : 'DALANG';

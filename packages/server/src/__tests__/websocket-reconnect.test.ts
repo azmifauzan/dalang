@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDalangServer } from '../app.js';
+import { openDatabase } from '@dalang/core';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIST_DIR = path.resolve(here, '../../../web/dist');
@@ -273,6 +274,76 @@ async function connectSilentWebSocket(port: number): Promise<{
 }
 
 describe('WebSocket heartbeat and reconnect (R7)', () => {
+  it('isolates project and run subscriptions through switches and reconnects', async () => {
+    const dbPath = path.join(makeTempDir('ws-scope-'), 'test.db');
+    const db = openDatabase(dbPath);
+    db.sqlite.pragma('foreign_keys = OFF');
+    const project = db.sqlite.prepare("INSERT INTO projects (id, name, path, created_at, updated_at) VALUES (?, ?, ?, 'now', 'now')");
+    project.run('p1', 'one', '/one');
+    project.run('p2', 'two', '/two');
+    const run = db.sqlite.prepare("INSERT INTO runs (id, project_id, task_id, profile_id, provider, started_at, log_path) VALUES (?, ?, 'task', 'profile', 'test', 'now', 'log')");
+    run.run('r1', 'p1');
+    run.run('r2', 'p2');
+    db.close();
+    const server = await createDalangServer({ dbPath, enableScheduler: false });
+    cleanups.push(server.close);
+    await server.app.ready();
+    const a = await server.app.injectWS('/ws', { headers: { host: 'localhost' } });
+    const b = await server.app.injectWS('/ws', { headers: { host: 'localhost' } });
+    const framesA: string[] = [];
+    const framesB: string[] = [];
+    a.on('message', (data: Buffer) => framesA.push(data.toString()));
+    b.on('message', (data: Buffer) => framesB.push(data.toString()));
+    const send = (socket: typeof a, command: object) => socket.send(JSON.stringify(command));
+    send(a, { type: 'project.subscribe', projectId: 'p1' });
+    send(b, { type: 'project.subscribe', projectId: 'p2' });
+    send(a, { type: 'run.subscribe', runId: 'r2' });
+    send(b, { type: 'run.subscribe', runId: 'r1' });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const log = (projectId: string, runId: string, line: string) => server.events.emitEvent({ type: 'run.log', projectId, taskId: 'task', runId, line });
+    log('p1', 'r1', 'secret-one');
+    log('p2', 'r2', 'secret-two');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(framesA.join('')).not.toContain('secret');
+    expect(framesB.join('')).not.toContain('secret');
+    send(a, { type: 'run.subscribe', runId: 'r1' });
+    send(b, { type: 'run.subscribe', runId: 'r2' });
+    await waitFor(() => framesA.join('').includes('secret-one') && framesB.join('').includes('secret-two'));
+    expect(framesA.join('')).not.toContain('secret-two');
+    expect(framesB.join('')).not.toContain('secret-one');
+    send(a, { type: 'run.unsubscribe', runId: 'r1' });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    log('p1', 'r1', 'after-unsubscribe');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(framesA.join('')).not.toContain('after-unsubscribe');
+    send(a, { type: 'project.subscribe', projectId: 'p2' });
+    send(a, { type: 'run.subscribe', runId: 'r2' });
+    await waitFor(() => framesA.join('').includes('secret-two'));
+    log('p1', 'r1', 'after-switch');
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(framesA.join('')).not.toContain('after-switch');
+    send(a, { type: 'project.subscribe', projectId: 'missing' });
+    send(a, { type: 'run.subscribe', runId: 'r2' });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    log('p2', 'r2', 'after-invalid-project');
+    await waitFor(() => framesB.join('').includes('after-invalid-project'));
+    expect(framesA.join('')).not.toContain('after-invalid-project');
+    a.close();
+    const update = openDatabase(dbPath);
+    update.sqlite.prepare("UPDATE runs SET status = 'completed' WHERE id = 'r2'").run();
+    update.close();
+    const reconnected = await server.app.injectWS('/ws', { headers: { host: 'localhost' } });
+    const framesC: string[] = [];
+    reconnected.on('message', (data: Buffer) => framesC.push(data.toString()));
+    send(reconnected, { type: 'project.subscribe', projectId: 'p2' });
+    send(reconnected, { type: 'run.subscribe', runId: 'r2' });
+    send(reconnected, { type: 'run.unsubscribe', runId: 'r2' });
+    await waitFor(() => framesC.join('').includes('secret-two'));
+    expect(framesC.join('')).not.toContain('secret-one');
+    reconnected.close();
+    b.close();
+  });
+
   it('closes unresponsive sockets on missed heartbeat, keeps responsive sockets alive, and clears timers on shutdown', async () => {
     const HEARTBEAT_MS = 50;
     const origSetInterval = globalThis.setInterval;
@@ -348,8 +419,8 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       // Responsive socket remains open across several heartbeat intervals and still receives events.
       await new Promise((r) => setTimeout(r, HEARTBEAT_MS * 4));
       expect(liveWs.readyState).toBe(WebSocket.OPEN);
-      server.events.emitEvent({ type: 'sessions.updated', projectId: 'proj-alive' });
-      await waitFor(() => received.some((e) => e.projectId === 'proj-alive'), 2000, 'live event after heartbeats');
+      server.events.emitEvent({ type: 'provider.updated', provider: 'test' });
+      await waitFor(() => received.some((e) => e.type === 'provider.updated'), 2000, 'live event after heartbeats');
 
       // Shutdown closes remaining sockets with 1001 and clears the heartbeat interval timer.
       closedServer = true;
@@ -548,7 +619,7 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       const baselineWindowListeners = await cdp.evalJs<number>(`window.__wsProbe.activeWindowListeners`);
       expect(baselineWindowListeners).toBeGreaterThanOrEqual(3);
 
-      // Switch project to Project Beta -> previous socket and listeners must be cleaned up.
+      // Project changes reuse the same socket and listeners.
       const clickedBeta = await cdp.evalJs<boolean>(`
         (() => {
           const btn = Array.from(document.querySelectorAll('button')).find((b) =>
@@ -571,14 +642,14 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
             })`,
           );
           return (
-            stats.total >= 2 &&
+            stats.total === 1 &&
             stats.prevListeners.every((n) => n === 0) &&
             stats.winListeners === baselineWindowListeners &&
             server1.app.websocketServer.clients.size === 1
           );
         },
         8000,
-        'project switch WS and listener cleanup',
+        'project switch keeps one WS',
       );
 
       // Switch back to Project Alpha and reopen the session before restarting the server.
