@@ -2,9 +2,9 @@
 
 Dates are 2026. Versions follow the phases in [docs/PRD.md](docs/PRD.md).
 
-## Unreleased
+## 0.15.1 (Reliability, parity, context between tasks), 30 Nov
 
-Reliability and parity (v0.15), and context between tasks (v0.15.1). Database schema v21; the upgrade from v19 only adds columns and tables.
+Also ships 0.15.0, which was not published on its own: reliability and parity (v0.15), and context between tasks (v0.15.1). Database schema v21; the upgrade from v19 only adds columns and tables.
 
 **Security**
 
@@ -37,9 +37,8 @@ Reliability and parity (v0.15), and context between tasks (v0.15.1). Database sc
 **Fixes**
 
 - Codex token counts and cost estimates in interactive sessions were far too low: only the last model request was kept, and cached input was counted twice. Numbers stored by earlier builds stay as they are.
-- A fatal-error rule for a Codex "user namespaces" line never matched real output, and the line is only a startup warning. The rule is gone, and an integration failure that prints it is no longer called a sandbox problem.
 
-**Checked:** typecheck, tests, and build; room commands in a Linux terminal; the web panels in headless Chrome; one A/B run of four small tasks with real Codex executors and Claude Code reviews. That run worked; neither variant needed a fix round, and it is too small to show a benefit from the context, which will be measured on a larger phase. **Not checked:** live Claude Code or Antigravity executors, a live Lead turn, larger tasks, macOS, and Windows.
+**Checked:** typecheck, tests, and build; the packed tarball installed in an empty folder (version, `dalang doctor`, web server and the new interface served); a copy of a schema v19 database from 0.14.12 upgraded to v21 with the same row counts and no foreign key errors; two rooms in Linux terminals with that package (closing one keeps the server and the other room, a killed server comes back, `dalang stop` ends it); room commands in a Linux terminal; the web panels in headless Chrome; one A/B run of four small tasks with real Codex executors and Claude Code reviews. That run worked; neither variant needed a fix round, and it is too small to show a benefit from the context, which will be measured on a larger phase. **Not checked:** live Claude Code or Antigravity executors, a live Lead turn, larger tasks, macOS, and Windows. The live agent runs used a build from before the version bump.
 
 ## 0.14.12 (Independent terminals, project checks), 27 Nov
 

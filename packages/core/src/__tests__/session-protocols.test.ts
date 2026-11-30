@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
+import { DALANG_VERSION } from '@dalang/shared';
 import { ClaudeCodeAdapter } from '../adapters/claude.js';
 import { CodexAdapter } from '../adapters/codex.js';
 import { AntigravityAdapter } from '../adapters/antigravity.js';
@@ -201,7 +202,10 @@ describe('R1 linear session protocol replay across all three providers', () => {
   const recordingsScript = path.resolve(here, '../../scripts/recordings.mjs');
 
   it('replays new and resumed interactive turns for Claude, Codex, and Antigravity from the sanitized linear fixture', async () => {
-    const transcript = loadReplayTranscript(fixturePath);
+    // DALANG sends its own version when a session starts; the fixture must not pin one.
+    const transcript: ReturnType<typeof loadReplayTranscript> = JSON.parse(
+      JSON.stringify(loadReplayTranscript(fixturePath)).replaceAll('{{DALANG_VERSION}}', DALANG_VERSION),
+    );
     const runner = new ReplayCliRunner(transcript);
 
     // 1. Claude new turn (with interactive steering) + resume turn

@@ -110,7 +110,7 @@
             "id": 1,
             "method": "initialize",
             "params": {
-              "clientInfo": { "name": "dalang", "version": "0.14.12" }
+              "clientInfo": { "name": "dalang", "version": "{{DALANG_VERSION}}" }
             }
           }
         },
@@ -224,7 +224,7 @@
             "id": 1,
             "method": "initialize",
             "params": {
-              "clientInfo": { "name": "dalang", "version": "0.14.12" }
+              "clientInfo": { "name": "dalang", "version": "{{DALANG_VERSION}}" }
             }
           }
         },
@@ -316,7 +316,7 @@
             "params": {
               "protocolVersion": 1,
               "clientCapabilities": {},
-              "clientInfo": { "name": "dalang", "version": "0.14.12" }
+              "clientInfo": { "name": "dalang", "version": "{{DALANG_VERSION}}" }
             }
           }
         },
@@ -424,7 +424,7 @@
             "params": {
               "protocolVersion": 1,
               "clientCapabilities": {},
-              "clientInfo": { "name": "dalang", "version": "0.14.12" }
+              "clientInfo": { "name": "dalang", "version": "{{DALANG_VERSION}}" }
             }
           }
         },

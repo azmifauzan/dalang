@@ -145,7 +145,7 @@ If the npm registry does not have the newest release yet, install the tarball at
 
 ### Database upgrades
 
-Dalang upgrades its database the first time a newer version starts, from any earlier release, and keeps your projects, sessions, briefs, plans, tasks, settings, and profiles. The latest release uses schema v19. A build from `main`, not yet released, uses schema v21:
+Dalang upgrades its database the first time a newer version starts, from any earlier release, and keeps your projects, sessions, briefs, plans, tasks, settings, and profiles. The current schema is v21:
 
 | Release | Schema | What the upgrade does |
 | --- | --- | --- |
@@ -160,8 +160,8 @@ Dalang upgrades its database the first time a newer version starts, from any ear
 | v0.14.5 | v17 | Adds indexes on the foreign keys that pages read most, `client_request_id` on tasks, `delivery_id` on automation runs, and a `webhook_deliveries` table, all additive. Turns on `busy_timeout` and `synchronous = NORMAL` |
 | v0.14.9 | v18 | Renames the seeded `coder-small`, `coder-medium`, `coder-heavy`, and `qa` profiles to `executor-light`, `executor-medium`, `executor-heavy`, and `checker`; old names still resolve |
 | v0.14.11 | v19 | Adds the approved task worktree setup to projects |
-| Not yet released | v20 | Adds the time of each step (setup, slot wait, agent, verify, review) to runs |
-| Not yet released | v21 | Adds pre-edit research to runs, and tables for shared session decisions and findings and for task handoff notes |
+| v0.15.1 | v20 | Adds the time of each step (setup, slot wait, agent, verify, review) to runs |
+| v0.15.1 | v21 | Adds pre-edit research to runs, and tables for shared session decisions and findings and for task handoff notes |
 
 An upgrade is one way. An older build refuses a newer database with `Database schema vN is newer than this DALANG build`, so restore your pre-upgrade backup to go back. A server that is still running keeps the old code and schema in memory, so restart it after updating.
 

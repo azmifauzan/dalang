@@ -1,6 +1,6 @@
 # PRD: DALANG
 
-Nov 18, 2026 · @Fauzan · Released through v0.14.12 (Nov 27, 2026). v0.15 and v0.15.1 are implemented and not yet released (Nov 30, 2026)
+Nov 18, 2026 · @Fauzan · Updated through v0.15.1, Nov 30, 2026
 
 ## Summary
 
@@ -319,8 +319,8 @@ Each phase must be useful on its own before the next one starts.
 | v0.14.10 | Project worktree setup with approval, local files, snapshots, and visible results; live activity for Antigravity agents | A PHP project's approved setup prepares each task worktree, the next task starts from a snapshot, and a failed setup is shown in the room | Shipped in v0.14.11 (0.14.10 was not published on its own). Schema v19. Ships U11 and closes B23 and B24. Internet only during setup was dropped: the agent CLI needs the network in the same sandbox |
 | v0.14.11 | Fewer fix rounds for medium and high tasks, no verify rerun by the reviewer, time split per run | A medium or high task's executor checks its work as the reviewer will, and every executor run logs where its time went | Released in v0.14.11. Starts P1 and P4. The first-review pass rate is not measured yet |
 | v0.14.12 | Background server, DALANG files kept out of user history, project check before merge, reference images and unchecked items, fixes for the terminal room and worktree setup | Closing any terminal stops nothing; no `.dalang/` file reaches the user's branch; the approved project check must pass before review | Released in v0.14.12. Closes B26 to B33. Needs live confirmation of the project check and references with real agents |
-| v0.15 | Reliability and parity: fatal provider errors fail fast, restart recovery, session protocol replay, waiting view, room and web parity, merge conflicts handled, structured questions, commands while busy, result summary, continue fixing after a failed review | B1, B6 to B8, B12, and B16 to B22 are closed with tests that failed before the fix, R1 follows the T3 Code design, and typecheck, tests, and build pass | Implemented, not released. Reviewed 30 Nov 2026; see the review under v0.15.1 |
-| v0.15.1 | Context between tasks: shared decisions and findings, research before editing for medium and high tasks, handoff notes when a task stops | Later tasks receive the earlier tasks' decisions; fewer fix rounds and file re-reads than the v0.15 baseline, measured with P4 | Implemented, not released. Works with live agents. The comparison with the v0.15 baseline moved to the evaluation after the v0.16 run (decided 30 Nov 2026) |
+| v0.15 | Reliability and parity: fatal provider errors fail fast, restart recovery, session protocol replay, waiting view, room and web parity, merge conflicts handled, structured questions, commands while busy, result summary, continue fixing after a failed review | B1, B6 to B8, B12, and B16 to B22 are closed with tests that failed before the fix, R1 follows the T3 Code design, and typecheck, tests, and build pass | Released in v0.15.1 (0.15.0 was not published on its own). Reviewed 30 Nov 2026; see the review under v0.15.1 |
+| v0.15.1 | Context between tasks: shared decisions and findings, research before editing for medium and high tasks, handoff notes when a task stops | Later tasks receive the earlier tasks' decisions; fewer fix rounds and file re-reads than the v0.15 baseline, measured with P4 | Released in v0.15.1. Works with live agents. The comparison with the v0.15 baseline is the evaluation after the v0.16 run (decided 30 Nov 2026) |
 | v0.16 | Speed: per-project events, output hub, paged history, block-wise streaming | Recordings show improvement over the baseline; render and payload budgets pass | Planned |
 | v0.17 | Agent tools: DALANG browser, browser evidence at the gate, per-project MCP allowlist | An executor tests a dev server in the browser on all three providers, and Gate 2 shows the evidence | Planned |
 | v0.18, v0.19 | Telegram bridge, then Slack bridge | See [the chat app plan](#v012-v013-v018-v019-terminal-room-auto-and-chat-apps) | Planned |
@@ -987,7 +987,7 @@ Milestones: v0.12 is phases 0 to 4 (the terminal room), v0.13 is Auto mode, v0.1
 
 ### v0.15 to v0.17: reliability, speed, and agent tools (planned 26 Nov 2026)
 
-Status: planned with the user on 26 Nov 2026. v0.15 and v0.15.1 are implemented and not released (see the review under v0.15.1); v0.16 and v0.17 are not started. These phases come before the chat app bridges, which move to v0.18 and v0.19.
+Status: planned with the user on 26 Nov 2026. v0.15 and v0.15.1 are released in v0.15.1 (see the review under v0.15.1); v0.16 and v0.17 are not started. These phases come before the chat app bridges, which move to v0.18 and v0.19.
 
 #### Intent
 
@@ -1189,7 +1189,7 @@ Fixed in this review. Items marked * have a test that was seen to fail on the ea
 | R5 (d) * | Nothing failed when a web action had no room counterpart: the inventory is typed by hand. Two of its scenario IDs did not exist | A test compares the API calls of both clients, with a reason for each web-only call; unknown scenario IDs fail |
 | F6 * | The triage report read the server log from a path nothing writes, so it never held a log; of `dalang doctor` it had four checks and no agent CLI | Reads `logs/server.log`; adds each agent CLI's version and login state, without account details |
 | P3 | The Auto plan prompt, the usual path for a whole phase, still asked for `depends_on` for serial work | Asks only where a task needs another's output or files |
-| C1 * | A removed item came back when a later run reported it again; items and notes of discarded work reached later prompts | Removal is kept (`removed_at`, schema v21, not yet released); retry from scratch, reject, discard, and rollback drop the task's items and notes |
+| C1 * | A removed item came back when a later run reported it again; items and notes of discarded work reached later prompts | Removal is kept (`removed_at`, schema v21); retry from scratch, reject, discard, and rollback drop the task's items and notes |
 | C2 * | A note written after editing, or sent with the result, was given to the reviewer as written before editing | It is labelled by what DALANG can tell from file times |
 | C3 * | A stop during verify or review left no handoff; a restart note claimed no edits although DALANG had not looked | Both fixed |
 | Size limit * | Cutting the middle of a long prompt could cut the result schema (4,734 characters against a 4,500 character tail), and a provider switch appended up to 6,000 characters of diff after it | Optional blocks shrink first, the result format is never cut, and a switch uses only the room left |
@@ -1248,7 +1248,7 @@ What it shows: C1 to C3 work with real agents. It does **not** meet the v0.15.1 
 
 **Correction** (30 Nov 2026): the first version of this table gave 25 repeat reads for A and 15 for B, and said A re-read files more often. That count was wrong. It took any command that held a reading program and a file name, so writing the research note with a heredoc, which only A was asked to do, counted as reading the files named in it. The figures above come from `scripts/measure-run.mjs`.
 
-**Found in the live run, fixed after it** (not yet released): in Codex interactive sessions DALANG kept only the last model request of `thread/tokenUsage/updated` as the turn's usage (66 to 173 output tokens for runs of one to four minutes), and counted cached input twice. In a real two-turn thread, `total` counts the whole thread and `last` one request. A turn is now what `total` gained since just before its first request, with cached input apart; three tests with the recorded numbers failed on the earlier code. A live turn through the adapter then stored the same input and output as Codex's `total` (83 output tokens, where the earlier code would have kept 7). Token counts stored by earlier builds are not recalculated, so the token numbers of the A/B run above are too low; its other measures do not depend on them.
+**Found in the live run, fixed after it** (in v0.15.1): in Codex interactive sessions DALANG kept only the last model request of `thread/tokenUsage/updated` as the turn's usage (66 to 173 output tokens for runs of one to four minutes), and counted cached input twice. In a real two-turn thread, `total` counts the whole thread and `last` one request. A turn is now what `total` gained since just before its first request, with cached input apart; three tests with the recorded numbers failed on the earlier code. A live turn through the adapter then stored the same input and output as Codex's `total` (83 output tokens, where the earlier code would have kept 7). Token counts stored by earlier builds are not recalculated, so the token numbers of the A/B run above are too low; its other measures do not depend on them.
 
 Not verified:
 
