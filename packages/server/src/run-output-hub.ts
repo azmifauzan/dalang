@@ -81,13 +81,9 @@ export class RunOutputHub {
   subscribe(sink: Sink, runId: string): void {
     let runs = this.subscribers.get(sink);
     if (!runs) this.subscribers.set(sink, runs = new Map());
-    const existing = runs.get(runId);
-    if (!existing) {
+    if (!runs.has(runId)) {
       // Start cursor at -1 so the first frame of every new subscription sets reset=true.
       runs.set(runId, { cursor: -1, finishing: false });
-    } else {
-      existing.finishing = false;
-      existing.onFinished = undefined;
     }
     if (!this.timer) {
       this.timer = setInterval(() => this.flush(), 100);

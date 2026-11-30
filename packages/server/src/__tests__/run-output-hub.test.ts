@@ -57,6 +57,9 @@ describe('run output hub', () => {
 
     // Run finishes while socket is over bufferedAmount: onFinished is deferred so client does not unsubscribe prematurely.
     hub.finishRun('run', sink, () => order.push('finished'));
+    // Repeated run.subscribe (e.g. from query refetches) must preserve the pending finishing state and completion callback.
+    hub.subscribe(sink, 'run');
+    hub.finishRun('run', sink);
     expect(frames).toHaveLength(0);
     expect(order).toEqual([]);
     expect(vi.getTimerCount()).toBe(1);

@@ -1305,7 +1305,8 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
       stopWsHeartbeat();
       await automationService.stop();
       await Promise.all([executionService.stopAll(), leadService.stopAllTurns()]);
-      for (const entry of Array.from(openSockets)) {
+      const closingSockets = Array.from(openSockets);
+      for (const entry of closingSockets) {
         entry.cleanup();
         try {
           entry.socket.close(1001);
@@ -1314,8 +1315,24 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
         }
       }
       openSockets.clear();
+      const forceTerminate = setTimeout(() => {
+        for (const entry of closingSockets) {
+          if (entry.socket.readyState !== 3) {
+            try {
+              entry.socket.terminate();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, 250);
+      forceTerminate.unref?.();
       app.server.closeAllConnections?.();
-      await app.close();
+      try {
+        await app.close();
+      } finally {
+        clearTimeout(forceTerminate);
+      }
       conn.close();
     },
   };

@@ -92,6 +92,12 @@ class SimpleCdpClient {
         this.pageErrors.push(detail?.text || 'Uncaught exception');
       }
     });
+    const rejectAll = () => {
+      for (const p of this.pending.values()) p.reject(new Error('CDP socket closed'));
+      this.pending.clear();
+    };
+    ws.addEventListener('close', rejectAll);
+    ws.addEventListener('error', rejectAll);
   }
 
   static async connect(wsUrl: string): Promise<SimpleCdpClient> {
