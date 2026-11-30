@@ -225,6 +225,31 @@ export function RoomApp({
     Map<string, { phase: string; stepText?: string; progressText?: string; completedSteps: Set<string>; model?: string | null }>
   >(() => new Map());
 
+  const sendWsRef = useRef<((command: object) => void) | null>(null);
+  const executionRef = useRef(execution);
+  executionRef.current = execution;
+  const prevSubscribedProjectRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const prevProjectId = prevSubscribedProjectRef.current;
+    prevSubscribedProjectRef.current = activeProjectId;
+    if (prevProjectId !== undefined && prevProjectId !== activeProjectId) {
+      setActivityPreviews(new Map());
+      setLiveSlotWaits(new Map());
+      setLiveRunProgress(new Map());
+      liveReplies.clear();
+    }
+    const send = sendWsRef.current;
+    if (!send) return;
+    send(activeProjectId ? { type: 'project.subscribe', projectId: activeProjectId } : { type: 'project.unsubscribe' });
+    if (activeProjectId === executionRef.current?.projectId) {
+      for (const run of executionRef.current.activeRuns) send({ type: 'run.subscribe', runId: run.id });
+    }
+  }, [activeProjectId, liveReplies]);
+  useEffect(() => {
+    if (execution?.projectId !== activeProjectId) return;
+    for (const run of execution.activeRuns) sendWsRef.current?.({ type: 'run.subscribe', runId: run.id });
+  }, [execution, activeProjectId]);
+
   const activeProjectIdRef = useRef(activeProjectId);
   activeProjectIdRef.current = activeProjectId;
   const activeSessionIdRef = useRef(activeSessionId);
@@ -570,6 +595,8 @@ export function RoomApp({
         };
 
         if (!pid || event.projectId !== pid) return;
+        if (event.type === 'run.started' && event.runId) sendWsRef.current?.({ type: 'run.subscribe', runId: event.runId });
+        if (event.type === 'run.finished' && event.runId) sendWsRef.current?.({ type: 'run.unsubscribe', runId: event.runId });
         switch (event.type) {
           case 'lead.log':
           case 'run.log': {
@@ -702,6 +729,16 @@ export function RoomApp({
         }
       },
       {
+        onSocketReady: (send) => {
+          sendWsRef.current = send;
+          const projectId = activeProjectIdRef.current;
+          if (projectId) {
+            send({ type: 'project.subscribe', projectId });
+            if (executionRef.current?.projectId === projectId) {
+              for (const run of executionRef.current.activeRuns) send({ type: 'run.subscribe', runId: run.id });
+            }
+          }
+        },
         onAuthRequired: () => {
           verifyAuth(true);
         },
@@ -709,6 +746,7 @@ export function RoomApp({
     );
     return () => {
       cancelled = true;
+      sendWsRef.current = null;
       unsubscribe();
     };
   }, [ready, authNeeded, wsReconnectEpoch, client, refreshSessionState, liveReplies]);

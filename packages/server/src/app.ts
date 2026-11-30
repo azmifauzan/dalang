@@ -42,6 +42,7 @@ import {
   UpdateSessionInputSchema,
   UpdateSettingsInputSchema,
   UpdateTaskInputSchema,
+  WebSocketCommandSchema,
   type ProviderStatus,
 } from '@dalang/shared';
 import {
@@ -68,6 +69,7 @@ import {
   type UpdateRegistryFetcher,
 } from '@dalang/core';
 import { registerAuth } from './auth.js';
+import { RunOutputHub } from './run-output-hub.js';
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const LOOPBACK_IPS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1']);
@@ -345,6 +347,25 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     return { update: await updateCheckService.getStatus({ force }) };
   });
 
+  const PROJECT_LIST_EVENTS = new Set([
+    'sessions.updated',
+    'brief.updated',
+    'plan.updated',
+    'review.finished',
+    'integration.finished',
+  ]);
+  const AUTOMATION_LIST_EVENTS = new Set([
+    'automation.updated',
+    'automation.triggered',
+    'automation.finished',
+  ]);
+  const outputHub = new RunOutputHub();
+  const stopOutputHub = events.onEvent((event) => {
+    if (event.type === 'run.log') outputHub.append(event);
+  });
+  const projectExists = conn.sqlite.prepare('SELECT 1 FROM projects WHERE id = ?');
+  const runExists = conn.sqlite.prepare('SELECT status FROM runs WHERE id = ? AND project_id = ?');
+
   // WebSocket live event stream with heartbeat liveness checks
   const wsHeartbeatIntervalMs = options.wsHeartbeatIntervalMs ?? DEFAULT_WS_HEARTBEAT_INTERVAL_MS;
   let wsClosing = false;
@@ -367,6 +388,9 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     canAccess: () => boolean;
     cleanup: () => void;
   }>();
+  // Tracks all WebSocket connections until their 'close' event so shutdown can
+  // force-terminate sockets (including revoked ones) whose peers stall the close handshake.
+  const liveSockets = new Set<{ readyState: number; terminate: () => void }>();
   const ensureWsHeartbeat = () => {
     if (wsClosing || wsHeartbeatTimer || wsHeartbeatIntervalMs <= 0) return;
     wsHeartbeatTimer = setInterval(() => {
@@ -412,10 +436,14 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
   app.addHook('onClose', async () => {
     wsClosing = true;
     stopWsHeartbeat();
+    stopOutputHub();
+    outputHub.clear();
   });
 
   app.get('/ws', { websocket: true }, (socket, req) => {
+    liveSockets.add(socket);
     if (wsClosing) {
+      socket.on('close', () => liveSockets.delete(socket));
       try {
         socket.close(1001);
       } catch {
@@ -424,6 +452,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
       return;
     }
     let cleaned = false;
+    let projectId: string | null = null;
     let unsubscribe = () => {};
     let untrack = () => {};
     const entry = {
@@ -435,10 +464,26 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
         cleaned = true;
         openSockets.delete(entry);
         unsubscribe();
+        outputHub.unsubscribe(sink);
         untrack();
         if (openSockets.size === 0) {
           stopWsHeartbeat();
         }
+      },
+    };
+    const sink = {
+      get bufferedAmount() { return socket.bufferedAmount; },
+      send: (data: string) => {
+        if (!auth.canAccess(req)) {
+          entry.cleanup();
+          try {
+            socket.close(4401);
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (socket.readyState === socket.OPEN) socket.send(data);
       },
     };
     openSockets.add(entry);
@@ -460,16 +505,84 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
         }
         return;
       }
+      if (event.type === 'run.log') return;
+      if ('projectId' in event && event.projectId !== projectId) {
+        if (socket.readyState === socket.OPEN) {
+          if (AUTOMATION_LIST_EVENTS.has(event.type)) {
+            socket.send(JSON.stringify({ type: 'automations.updated' }));
+          } else if (PROJECT_LIST_EVENTS.has(event.type)) {
+            socket.send(JSON.stringify({ type: 'projects.updated' }));
+          }
+        }
+        return;
+      }
+      if (event.type === 'run.finished' && outputHub.hasSubscription(sink, event.runId)) {
+        outputHub.finishRun(event.runId, sink, () => {
+          if (cleaned) return;
+          if (!auth.canAccess(req)) {
+            entry.cleanup();
+            try {
+              socket.close(4401);
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (socket.readyState === socket.OPEN) {
+            socket.send(JSON.stringify(event));
+          }
+        });
+        return;
+      }
       if (socket.readyState === socket.OPEN) {
         socket.send(JSON.stringify(event));
       }
     });
     ensureWsHeartbeat();
 
+    socket.on('message', (data: Buffer, isBinary: boolean) => {
+      if (cleaned) return;
+      if (!auth.canAccess(req)) {
+        entry.cleanup();
+        try {
+          socket.close(4401);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (isBinary || data.length > 4096) return;
+      try {
+        const parsed = WebSocketCommandSchema.safeParse(JSON.parse(data.toString()));
+        if (!parsed.success) return;
+        const command = parsed.data;
+        if (command.type === 'project.unsubscribe') {
+          projectId = null;
+          outputHub.unsubscribe(sink);
+        } else if (command.type === 'project.subscribe') {
+          outputHub.unsubscribe(sink);
+          projectId = projectExists.get(command.projectId) ? command.projectId : null;
+        } else if (command.type === 'run.unsubscribe') {
+          outputHub.unsubscribe(sink, command.runId);
+        } else if (projectId) {
+          const run = runExists.get(command.runId, projectId) as { status: string } | undefined;
+          if (run) {
+            outputHub.subscribe(sink, command.runId);
+            if (run.status !== 'running') outputHub.finishRun(command.runId, sink);
+          }
+        }
+      } catch {
+        // Ignore malformed frames.
+      }
+    });
+
     socket.on('pong', () => {
       entry.alive = true;
     });
-    socket.on('close', entry.cleanup);
+    socket.on('close', () => {
+      liveSockets.delete(socket);
+      entry.cleanup();
+    });
   });
 
   // Projects (F-01, F-02)
@@ -1209,8 +1322,25 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
         }
       }
       openSockets.clear();
+      const forceTerminate = setTimeout(() => {
+        for (const ws of Array.from(liveSockets)) {
+          if (ws.readyState !== 3) {
+            try {
+              ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }, 250);
+      forceTerminate.unref?.();
       app.server.closeAllConnections?.();
-      await app.close();
+      try {
+        await app.close();
+      } finally {
+        clearTimeout(forceTerminate);
+        liveSockets.clear();
+      }
       conn.close();
     },
   };

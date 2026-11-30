@@ -1258,12 +1258,31 @@ describe('WebSocket reconnect and cleanup (R7)', () => {
     const client = new RoomApiClient(port);
 
     // Also attach a direct connectEvents subscriber to verify live events before & after restart.
+    let directProjectSubscriptions = 0;
+    const trackSubscriptions = (server: typeof server1) => {
+      const wsServer = (server.app as unknown as { websocketServer: { on: (event: string, listener: (socket: { on: (event: string, listener: (data: Buffer) => void) => void }) => void) => void } }).websocketServer;
+      wsServer.on('connection', (socket) => {
+        socket.on('message', (data) => {
+          try {
+            const command = JSON.parse(data.toString()) as { type?: string; projectId?: string };
+            if (command.type === 'project.subscribe' && command.projectId === projectId) directProjectSubscriptions++;
+          } catch {
+            // Ignore unrelated frames.
+          }
+        });
+      });
+    };
+    trackSubscriptions(server1);
     const statusLog: boolean[] = [];
     const receivedEvents: string[] = [];
     const unsubDirect = client.connectEvents(
       (ev) => receivedEvents.push(ev.type),
       (connected) => statusLog.push(connected),
-      { baseDelayMs: 40, maxDelayMs: 120 },
+      {
+        baseDelayMs: 40,
+        maxDelayMs: 120,
+        onSocketReady: (send) => send({ type: 'project.subscribe', projectId }),
+      },
     );
     cleanups.push(async () => unsubDirect());
 
@@ -1276,7 +1295,7 @@ describe('WebSocket reconnect and cleanup (R7)', () => {
       throw new Error(`Timed out waiting for ${label}`);
     };
 
-    await waitUntil(() => statusLog.at(-1) === true, 5000, 'direct client initial connect');
+    await waitUntil(() => statusLog.at(-1) === true && directProjectSubscriptions >= 1, 5000, 'direct client initial subscription');
     server1.events.emitEvent({ type: 'sessions.updated', projectId });
     await waitUntil(() => receivedEvents.includes('sessions.updated'), 5000, 'event before restart');
 
@@ -1341,6 +1360,8 @@ describe('WebSocket reconnect and cleanup (R7)', () => {
       wsHeartbeatIntervalMs: 1000,
     });
     cleanups.push(server2.close);
+    trackSubscriptions(server2);
+    directProjectSubscriptions = 0;
 
     const renamed = await server2.app.inject({
       method: 'PATCH',
@@ -1354,6 +1375,7 @@ describe('WebSocket reconnect and cleanup (R7)', () => {
     await waitUntil(
       () =>
         statusLog.at(-1) === true &&
+        directProjectSubscriptions >= 2 &&
         wsClientCount(server2.app) === 2 &&
         screen.includes('Room After Reconnect'),
       10_000,
