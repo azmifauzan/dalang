@@ -138,7 +138,7 @@ DALANG automatically expires a cached "0% remaining" reading at its reset time (
 
 ### Claude reached its limit and the Lead fallback did not run
 
-Check the Lead's fallback in the browser under **Config → Agents → Team**. A backup model on the same Claude account shares the account limit. Choose another provider or a separate signed-in account directory. If you need to continue the current chat with a specific provider, use `/model` in the terminal or the browser's model picker. [Configure an Ask fallback](PROVIDERS.md#fallback-for-the-lead-in-ask)
+Check the Lead's fallback in the browser under **Config → Agents → Team**. A backup model on the same Claude account shares the account limit. Choose another provider or a separate signed-in account directory. If you need to continue the current chat with a specific provider, use `/model` in the terminal or the browser's model picker. [Configure an Ask fallback](PROVIDERS.md#configure-fallbacks-for-all-roles)
 
 ### "Repository config defines settings that can run commands"
 
@@ -190,6 +190,14 @@ A webhook call that returns `401` has a missing or wrong signature or timestamp.
 - `403 Forbidden: /mcp is loopback-only`: the request did not come from the same machine. In Docker, run the agent inside the container with `docker compose exec`.
 - The agent lists only read tools: the token is `read-only`. Create a `full-access` token to start or merge tasks.
 - Codex reports a timeout while `start_task` runs: set `tool_timeout_sec` in its `[mcp_servers.dalang]` block (the generated snippet uses 3600), or call `start_task` with `mode: "async"` and check progress with `get_task`.
+
+### A Codex log says it "needs access to create user namespaces"
+
+`Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces` is a startup warning. Codex prints it when it runs inside another sandbox, here Dalang's, and then works normally: Dalang runs Codex with Codex's own sandbox off. If a turn also hangs or fails, the cause is something else. A line that starts with `bwrap:` is a real sandbox failure; see [sandbox unavailable](#bubblewrap-sandbox-is-unavailable-or-sandbox-confinement-is-unavailable).
+
+### Collect diagnostics for a bug report
+
+Run `/triage [problem]` in the room, or open **Config → About → Report a problem**. [What it collects and where it is sent](USAGE.md#report-a-problem)
 
 ### Record provider CLI sessions for a bug report or replay test
 

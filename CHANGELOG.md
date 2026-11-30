@@ -2,6 +2,45 @@
 
 Dates are 2026. Versions follow the phases in [docs/PRD.md](docs/PRD.md).
 
+## Unreleased
+
+Reliability and parity (v0.15), and context between tasks (v0.15.1). Database schema v21; the upgrade from v19 only adds columns and tables.
+
+**Security**
+
+- **A captured webhook request can no longer start more runs.** A change on `main` (never released) let the unsigned delivery ID replace the replay check, so one signed request could be replayed under new IDs. A used signature now never starts another run, also after a restart. 0.14.12 and earlier releases did not have this flaw.
+
+**Room and browser**
+
+- Live detail while agents work: the current step and its target, finished steps, and progress notes, for the Lead, executors, and reviewers.
+- The room can do what the browser can, including advanced profile fields, routing rules, schedules, webhooks, MCP tokens, and editing the draft brief and plan (`/brief`, `/plan`). Theme, app password, and factory reset stay browser only.
+- Lead questions with numbered choices or buttons. Settings and read-only commands work while the Lead answers.
+- A summary block for each finished or failed task, and a Lead check-in when something fails or a run ends.
+- Every integration run posts its result. A sandbox failure is named as one, and you can approve a run outside the sandbox.
+- The plan approval view shows the longest dependency chain and the tasks that hold back the most others.
+- **Report a problem** (`/triage`) collects redacted diagnostics and asks before sending anything.
+- Time per step for each run, and a duration that leaves out the wait for an agent slot.
+
+**Runs**
+
+- Provider errors that mean the turn cannot continue end it at once, and a failed or timed-out turn shows its last error output.
+- Protocol replay tests for interactive sessions.
+- `low` and Quick tasks get one review round and stop at the merge question with the findings.
+
+**Context between tasks**
+
+- Executors can record decisions and findings; later tasks of the session receive the relevant ones. List or remove them in the browser or with `/context`.
+- Medium and high tasks are asked to write down their plan before editing. The reviewer receives it, labelled if it was written late.
+- A task that stops, fails, changes provider, or is cut off by a restart leaves handoff notes for the next attempt.
+- Executor prompts are limited to 24,000 characters; the result format is never cut.
+
+**Fixes**
+
+- Codex token counts and cost estimates in interactive sessions were far too low: only the last model request was kept, and cached input was counted twice. Numbers stored by earlier builds stay as they are.
+- A fatal-error rule for a Codex "user namespaces" line never matched real output, and the line is only a startup warning. The rule is gone, and an integration failure that prints it is no longer called a sandbox problem.
+
+**Checked:** typecheck, tests, and build; room commands in a Linux terminal; the web panels in headless Chrome; one A/B run of four small tasks with real Codex executors and Claude Code reviews. That run worked but showed no fewer fix rounds or file re-reads with context on. **Not checked:** live Claude Code or Antigravity executors, a live Lead turn, larger tasks, macOS, and Windows.
+
 ## 0.14.12 (Independent terminals, project checks), 27 Nov
 
 - **Closing a terminal no longer stops other work.** The first room used to run the server inside itself, so closing it stopped every run and left other rooms answering `fetch failed`. The server now runs in the background in its own session. Rooms and browser tabs connect to it; it starts when needed, restarts if it dies, and stops after 15 idle minutes with no room, tab, running work, or enabled automation. New: `dalang stop [--force]`. `dalang web` from a terminal uses the same server (`--foreground` keeps the old behaviour; containers and services are unchanged).

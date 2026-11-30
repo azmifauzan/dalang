@@ -1,6 +1,6 @@
 # PRD: DALANG
 
-Nov 18, 2026 · @Fauzan · Updated through v0.14.12, Nov 27, 2026
+Nov 18, 2026 · @Fauzan · Released through v0.14.12 (Nov 27, 2026). v0.15 and v0.15.1 are implemented and not yet released (Nov 30, 2026)
 
 ## Summary
 
@@ -319,8 +319,8 @@ Each phase must be useful on its own before the next one starts.
 | v0.14.10 | Project worktree setup with approval, local files, snapshots, and visible results; live activity for Antigravity agents | A PHP project's approved setup prepares each task worktree, the next task starts from a snapshot, and a failed setup is shown in the room | Shipped in v0.14.11 (0.14.10 was not published on its own). Schema v19. Ships U11 and closes B23 and B24. Internet only during setup was dropped: the agent CLI needs the network in the same sandbox |
 | v0.14.11 | Fewer fix rounds for medium and high tasks, no verify rerun by the reviewer, time split per run | A medium or high task's executor checks its work as the reviewer will, and every executor run logs where its time went | Released in v0.14.11. Starts P1 and P4. The first-review pass rate is not measured yet |
 | v0.14.12 | Background server, DALANG files kept out of user history, project check before merge, reference images and unchecked items, fixes for the terminal room and worktree setup | Closing any terminal stops nothing; no `.dalang/` file reaches the user's branch; the approved project check must pass before review | Released in v0.14.12. Closes B26 to B33. Needs live confirmation of the project check and references with real agents |
-| v0.15 | Reliability and parity: fatal provider errors fail fast, restart recovery, session protocol replay, waiting view, room and web parity, merge conflicts handled, structured questions, commands while busy, result summary, continue fixing after a failed review | B1, B6 to B8, B12, and B16 to B22 are closed with tests that failed before the fix, R1 follows the T3 Code design, and typecheck, tests, and build pass | Planned |
-| v0.15.1 | Context between tasks: shared decisions and findings, research before editing for medium and high tasks, handoff notes when a task stops | Later tasks receive the earlier tasks' decisions; fewer fix rounds and file re-reads than the v0.15 baseline, measured with P4 | Planned |
+| v0.15 | Reliability and parity: fatal provider errors fail fast, restart recovery, session protocol replay, waiting view, room and web parity, merge conflicts handled, structured questions, commands while busy, result summary, continue fixing after a failed review | B1, B6 to B8, B12, and B16 to B22 are closed with tests that failed before the fix, R1 follows the T3 Code design, and typecheck, tests, and build pass | Implemented, not released. Reviewed 30 Nov 2026; see the review under v0.15.1 |
+| v0.15.1 | Context between tasks: shared decisions and findings, research before editing for medium and high tasks, handoff notes when a task stops | Later tasks receive the earlier tasks' decisions; fewer fix rounds and file re-reads than the v0.15 baseline, measured with P4 | Implemented, not released. Works with live agents; one A/B run showed no fewer fix rounds or re-reads, so the done-when is not met |
 | v0.16 | Speed: per-project events, output hub, paged history, block-wise streaming | Recordings show improvement over the baseline; render and payload budgets pass | Planned |
 | v0.17 | Agent tools: DALANG browser, browser evidence at the gate, per-project MCP allowlist | An executor tests a dev server in the browser on all three providers, and Gate 2 shows the evidence | Planned |
 | v0.18, v0.19 | Telegram bridge, then Slack bridge | See [the chat app plan](#v012-v013-v018-v019-terminal-room-auto-and-chat-apps) | Planned |
@@ -987,7 +987,7 @@ Milestones: v0.12 is phases 0 to 4 (the terminal room), v0.13 is Auto mode, v0.1
 
 ### v0.15 to v0.17: reliability, speed, and agent tools (planned 26 Nov 2026)
 
-Status: planned with the user on 26 Nov 2026, not started. These phases come before the chat app bridges, which move to v0.18 and v0.19.
+Status: planned with the user on 26 Nov 2026. v0.15 and v0.15.1 are implemented and not released (see the review under v0.15.1); v0.16 and v0.17 are not started. These phases come before the chat app bridges, which move to v0.18 and v0.19.
 
 #### Intent
 
@@ -1142,6 +1142,87 @@ Not taken: agents registering themselves, claiming tasks, and locking files thro
 
 Done when: C1 to C3 are in place with tests, each executor prompt stays within a stated size limit, and a recorded run of comparable work shows fewer fix rounds or fewer re-reads per run than the v0.15 baseline, with the time split from P4.
 
+
+##### Review against this plan (30 Nov 2026)
+
+Covers v0.15 and v0.15.1: commit `0785278` and the uncommitted v0.15.1 work on top of it. Checked by reading the code against each item, the full gate (typecheck, 294 core, 23 server, and 79 CLI tests passed, 2 skipped, build), strict parity mode, `/brief`, `/plan`, and `/context` in a real Linux terminal, and a headless browser run of the built web UI with a fake agent (shared context panel, research card, live executor block with finished steps, handoff card; no console errors on the checked page, no horizontal overflow at 390px). The live check below used real agents.
+
+Fixed in this review. Items marked * have a test that was seen to fail on the earlier code.
+
+| Item | Gap | Fix |
+| --- | --- | --- |
+| R7 * | Security: a webhook delivery ID, which is not signed, replaced the signature replay check, so a captured request could start any number of runs under new IDs | A used signature never starts another run. Used signatures are stored, so a restart keeps them. A repeat of a known ID still returns its run |
+| U1 | The web UI showed live steps for the Lead only; executor, fix, and reviewer progress was dropped | One live block per running task in Work and Quick |
+| U1 * | A Claude tool step was never marked finished: no duration, nothing in the finished list | Claude tool results close their step |
+| R5 | The room could not edit a draft brief or add, edit, delete, or reorder draft tasks, while the inventory said parity | `/brief` and `/plan` |
+| R5 (d) * | Nothing failed when a web action had no room counterpart: the inventory is typed by hand. Two of its scenario IDs did not exist | A test compares the API calls of both clients, with a reason for each web-only call; unknown scenario IDs fail |
+| F6 * | The triage report read the server log from a path nothing writes, so it never held a log; of `dalang doctor` it had four checks and no agent CLI | Reads `logs/server.log`; adds each agent CLI's version and login state, without account details |
+| P3 | The Auto plan prompt, the usual path for a whole phase, still asked for `depends_on` for serial work | Asks only where a task needs another's output or files |
+| C1 * | A removed item came back when a later run reported it again; items and notes of discarded work reached later prompts | Removal is kept (`removed_at`, schema v21, not yet released); retry from scratch, reject, discard, and rollback drop the task's items and notes |
+| C2 * | A note written after editing, or sent with the result, was given to the reviewer as written before editing | It is labelled by what DALANG can tell from file times |
+| C3 * | A stop during verify or review left no handoff; a restart note claimed no edits although DALANG had not looked | Both fixed |
+| Size limit * | Cutting the middle of a long prompt could cut the result schema (4,734 characters against a 4,500 character tail), and a provider switch appended up to 6,000 characters of diff after it | Optional blocks shrink first, the result format is never cut, and a switch uses only the room left |
+| C1 web | The panel showed nothing when loading failed, and every button was named only "Remove" | Error with retry; each button names its item |
+| R2, B1 * | The rule meant to end a hung Codex turn never matched real output: Codex adds a time, colours, and a full stop. The line is also only a startup warning, so a rule that matched would have stopped healthy turns. The integration check called any failure that printed it a sandbox problem | Both rules removed. A hung turn still shows the line with the other stderr lines; real `bwrap:` failures still end at once |
+| B16 | No test covered commands while the Lead answers | A room screen test: `/config` opens, a message is refused with a reason, and the draft stays |
+
+Kept, with the reason:
+
+| Item | Difference | Reason |
+| --- | --- | --- |
+| U1 | The room shows the number of finished steps, without durations or an expandable list | One line per run keeps the layout stable; `/history log <runId>` has the detail. Needs the user's decision if the same view is required |
+| R5 (d) | The shared room and browser scenarios cover Ask, a structured question, a profile setting, statistics, and triage, not plan approval or the merge gate | Those two need an execution replay in both suites; they are tested separately |
+| C2 | DALANG cannot make an agent write the note before editing | That needs a separate agent turn, which costs more time than C2 is measured against. A missing or late note is labelled; file times cannot see a file edited both before and after the note |
+| P1 | The reviewer does not rerun verify | Decided during v0.15: DALANG already ran it, and the read-only workspace cannot |
+
+**Done-when proof for the v0.15 bugs** (30 Nov 2026). "Earlier code" means today's test run on the tree before the fix. "Switched off" means the fix was disabled in today's code, for tests whose earlier tree lacked the API they call.
+
+| Bug | Proof that the test fails without the fix |
+| --- | --- |
+| B1 | Switched off: the `bwrap:` fatal rules (8 tests; the turn ends only at its time limit). The Codex part of the old fix is covered by the R2 row above |
+| B6 | Earlier code: the 8 interactive replay regressions fail |
+| B7 | Switched off: the progress text stays in front of the answer |
+| B8 | Switched off: no phase or step is read from protocol lines |
+| B12 | Earlier code: the structured question is not stored |
+| B16 | Switched off (only `/stop` and `/exit` allowed): the new room test fails. In the web UI, checked in a browser: while the Lead answers, the draft stays, sending is disabled with the reason shown, and the model picker and Config still work |
+| B17 | Earlier code: the closing note has no line per task |
+| B18 | Switched off (`/profile`): the room command test fails. The API parity test also fails on the earlier room client |
+| B19 | Switched off (continue starts over): the continue test fails |
+| B20 | Earlier code: no correct slot-wait report |
+| B21 | Earlier code: a sandbox failure is not classified |
+| B22 | Earlier code: the Lead gets no supervision turn |
+| B25 | Earlier code: the executor prompt has no reviewer checklist. This proves the change, not a better pass rate |
+
+**B1 cause.** The plan listed three guesses for the line in the hung turns' logs: Codex's own sandbox, a missing DALANG sandbox, or AppArmor. A probe with no model turn (`initialize` and `thread/start` only, Codex 0.172.0) prints the line inside DALANG's sandbox and not outside it, and both calls succeed either way. In stored run logs, 30 reviews that printed it still reached a verdict. So the line comes from Codex checking its own sandbox inside DALANG's, which DALANG does not use, and it did not cause the hang. The two hung turns of 25 Nov stored nothing but this line, and the next attempts, minutes later, answered normally. What made them hang cannot be found from that evidence: no protocol frames were recorded.
+
+**Live check** (30 Nov 2026). Four chained `medium` tasks in a new plain Node project, run once with C1 to C3 (A) and once with them switched off (B), at the same time, with real agents: Codex `gpt-6.1-terra` as executor, Claude Code as reviewer (cross-model review), and the user's profile settings copied into a new database. The plan was inserted approved, without a Lead turn.
+
+| Measure | A (with context) | B (without) |
+| --- | --- | --- |
+| Reviews passed in round 1 | 4 of 4 | 4 of 4 |
+| Fix rounds | 0 | 0 |
+| Hidden checks on the merged result | 8 of 8 | 8 of 8 |
+| Executor time, then review time | 431 s, 91 s | 444 s, 88 s |
+| Whole run | 597 s | 601 s |
+| Executor commands, then repeat reads of a file (counted from command text) | 38, 25 | 39, 15 |
+| Decisions and findings stored | 15 | 4 |
+| Largest executor prompt (limit 24,000 characters) | 11,292 | 8,276 |
+
+- C1: the prompts of T-002 to T-004 in A held the shared block; none in B did.
+- C2: all four research notes in A were written before the edits. In B, without the instruction, the executor still sent research with its result, because the result schema has the field; DALANG labelled it as possibly written afterwards and passed it to the reviewer. B also stored four decisions that way, and used none. So B is a control for the instructions and the shared block, not for the schema.
+- C3: a fifth task in A was stopped after 35 seconds and continued. The stop left a note, the next prompt held it and the shared block, and the task passed its first review.
+- The hidden checks were first written for amounts in cents. Both variants had made the ledger take amount strings, which the task text allowed, so the checks were rewritten for that interface before scoring.
+
+What it shows: C1 to C3 work with real agents. It does **not** meet the v0.15.1 done-when: with no fix round in either variant there was none to save, and A re-read files more often, not less. One run of small tasks is too little to say that context hurts or helps. By the C2 rule (keep it only if it lowers fix rounds by more than it adds to run time), no benefit is shown yet, and no added time either; keeping or removing C2 is open.
+
+**Found in the live run, fixed after it** (not yet released): in Codex interactive sessions DALANG kept only the last model request of `thread/tokenUsage/updated` as the turn's usage (66 to 173 output tokens for runs of one to four minutes), and counted cached input twice. In a real two-turn thread, `total` counts the whole thread and `last` one request. A turn is now what `total` gained since just before its first request, with cached input apart; three tests with the recorded numbers failed on the earlier code. A live turn through the adapter then stored the same input and output as Codex's `total` (83 output tokens, where the earlier code would have kept 7). Token counts stored by earlier builds are not recalculated, so the token numbers of the A/B run above are too low; its other measures do not depend on them.
+
+Not verified:
+
+- P1: all 9 first reviews passed (5 in A, 4 in B), but these tasks were small. They do not compare with the v0.15 run, where 13 of 16 larger tasks failed their first review.
+- v0.15.1 done-when: needs larger work in which fix rounds happen, repeated several times.
+- Live Claude Code or Antigravity executors, a live Lead turn, R6, and macOS and Windows.
+- `X-Hub-Signature-256` has no timestamp, so the same signed body can start a run again after 24 hours.
 
 #### v0.16: speed
 

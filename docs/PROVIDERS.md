@@ -77,4 +77,6 @@ The terminal header shows the 5-hour and weekly quota left for each available CL
 
 Open **Statistics** to compare providers and projects by runtime, failures, fallbacks, and captured tokens. **Runs (L / E / F / R)** breaks the total down into Lead, execution, fix, and review runs. Lead turns include Ask, Quick planning, and Full discussion and planning. Dalang can recover historical Lead usage from saved technical logs when those logs are available and readable. The CLI may omit some usage fields.
 
+A Codex turn's tokens are the sum of every model request in that turn, with cached input counted apart. Builds before this fix kept only the last request of an interactive Codex session, so their stored Codex token counts and cost estimates are far too low. Those stored numbers are not recalculated. The fix is on `main` and not yet released.
+
 Dalang shows costs on an API-equivalent basis using reported amounts or reference model rates. Check your provider account for actual subscription charges.

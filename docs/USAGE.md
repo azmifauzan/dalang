@@ -49,11 +49,13 @@ Run `dalang` in an interactive terminal to open the team room. The Dalang server
 - **Team timeline:** the Lead, executors, checker, and reviewer post plans, task status, diff stats or answers, verification (or skipped verification), and review verdicts under their own profile names. Agent replies render headings, emphasis, lists, code, and link labels. The browser chat shows the same feed.
 - **Reply as it is written:** while the Lead, or a profile you asked with `@<profile>`, answers in Ask mode, the latest lines of the reply appear under the timeline with `writing...`, and the finished message replaces them. Claude Code, Codex, and Antigravity stream their text as they write it. A provider run without live output shows each finished message instead.
 - **Terminal title:** the title bar shows the chat title and project (for example `Fix login · shop`), with an animated spinner while a turn or task is running and `*` when a gate or question needs input. Question detection for free-form replies uses punctuation. The previous terminal title is restored on exit in terminals that support title stacks.
-- **Working status:** the line above the composer shows an animated spinner, elapsed time, the agent and provider, a short activity such as reading files, running a command, or writing a response, and an `Esc to stop` hint. `+N` counts other active agents. When a provider has no recognized activity event, the line shows a general working status.
+- **Working status:** the lines above the composer show an animated spinner, elapsed time, the agent, provider, and model, the current step with its target (a file, search pattern, or command), the number of finished steps, the agent's latest progress note, and an `Esc to stop` hint. Several running agents get one line each, up to three, and `+N` counts the rest. A run waiting for an agent slot says so, with the account and how many runs hold it. When a provider has no recognized activity event, the line shows a general working status.
 - **Mention routing (`@<profile>`):**
   - An untagged message, or `@lead`, goes to the Lead in the composer mode (`auto`, `ask`, `quick`, or `full`).
   - `@<profile>` for an idle profile (such as `@reviewer` or `@executor-light`) asks that profile in read-only Ask mode without changing the session mode.
   - `@<profile>`, `@executor`, or `@coder` while an executor is running sends your message as a steering note (`@checker` also routes to the checker profile). The profile names from earlier versions (`@coder-small`, `@coder-medium`, `@coder-heavy`, `@qa`) still work. A run on a CLI that cannot take steering refuses the message.
+- **Questions with choices:** when the Lead needs a decision, it can offer numbered choices. Type the number (several numbers where more than one is allowed), or your own answer where the question accepts one. The browser shows the same choices as buttons.
+- **While the Lead answers or tasks run:** commands that only read or change settings still work, for example `/config`, `/model`, `/help`, `/diff`, `/work`, `/context`, and `/stop`. A model change applies to your next message. Anything that has to wait is refused with the reason, and your text stays in the composer. In the browser, your draft stays, sending is disabled while the Lead answers, and the model picker and Config keep working.
 - **Gates:** when a Quick plan, brief, plan, or finished task waits for you, type `y` or `n` and press Enter. `n` leaves the item waiting; a task waiting for merge or acceptance is only discarded with `/reject`. For an answer task, accepting saves the answer to `.dalang/answers/{task-id}.md` (the task's internal id, shown in the accept report) and session history without creating a git merge commit.
 ### Commands and keyboard shortcuts
 
@@ -71,7 +73,23 @@ Run `dalang` in an interactive terminal to open the team room. The Dalang server
 | `/resume [n\|id]` | Pick an earlier session of this project from a list, newest first, and continue it |
 | `/update [check\|clis\|all]` | Check for or install the latest Dalang release (prompting `/restart` when updated), update all connected agent CLIs (`clis`), or update both (`all`) |
 | `/restart` | Restart the room and return to the selected project, session, mode, and model. Running work is not affected. After an update, the background server switches to the new version once it has no work |
-| `/setup [approve\|set <cmd>\|maintenance <cmd>\|files <paths>\|off\|reset]` | Show or change what prepares each task worktree of this project. `reset` drops the saved snapshot |
+| `/setup [approve\|check <cmd>\|set <cmd>\|maintenance <cmd>\|files <paths>\|off\|reset]` | Show or change what prepares each task worktree of this project, and the project check. `reset` drops the saved snapshot |
+| `/project [settings\|lead\|integration\|push\|pr\|remote\|md\|delete]` | Project settings: Lead, integration command, push and PR after merge, remote, `PROJECT.md`, and removal |
+| `/session [list\|rename <title>\|archive\|unarchive\|discard\|delete]` | Manage the chats of this project |
+| `/providers [refresh\|clear-cooldown <provider>]` | Agent CLI status and quota cooldowns |
+| `/profile [list\|show <name>\|add\|set <name> <field> <value>\|delete <name>]` | Agent profiles, including parallel slots, account folder, permission mode, review rounds, timeouts, and role prompt |
+| `/routing [list\|add\|edit\|move\|delete]` | Task routing rules and their order |
+| `/automation [list\|add\|enable\|disable\|trigger\|rotate\|runs\|delete]` | Schedules and webhooks |
+| `/tokens [list\|create\|revoke\|delete]` | Tokens for outside agents over MCP |
+| `/brief [show\|set <field> <value>]` | Read or edit the draft brief. Separate list items with `;` |
+| `/plan [list\|show <id>\|add\|set <id> <field> <value>\|move <id> <position>\|delete <id>]` | Read or edit the draft plan. Add a task as `/plan add <title> \| <goal> \| <criterion; criterion> \| <file, file>` |
+| `/work [status\|run <id>\|retry <id>\|assign <id> <profile>\|rollback <runId>\|push-pr <id>\|handoffs <id>]` | Tasks and runs with their time split, research, and handoff notes |
+| `/context [list\|remove <n\|id>]` | Decisions and findings that later tasks of this session receive |
+| `/continue [taskId]` | Continue a task that stopped or failed review, on its own branch |
+| `/integration [--outside-sandbox] [command]` | Run the integration command |
+| `/history [sessions\|runs\|log <runId>]` | Past sessions and runs, and a run's log |
+| `/stats [days]` | Runs, tokens, cost, and time per step |
+| `/triage [problem]` | Start a local Ask session with redacted diagnostics. It asks before anything is sent anywhere |
 | `/mouse` | Toggle mouse capture to allow ordinary text selection or wheel scrolling |
 | `/diff [taskId]` | Open the task diff (or answer text for answer tasks) in `$PAGER` (`less -R`, or `more` on Windows) |
 | `/merge [taskId]` | Merge a file task (or accept an answer task) that is waiting for approval |
@@ -178,6 +196,8 @@ In **Plan**, inspect tasks on the **Kanban** board or switch to the **Dependency
 
 ![Full Plan view showing the five-step navigation and an approved task on the kanban board](images/plan.webp)
 
+The approval view shows the longest chain of dependent tasks and the tasks that hold back the most others, so you can see when a plan will run mostly one task at a time.
+
 Break broad tasks into smaller ones with clear file boundaries. Use dependencies for work that must happen in order. Dalang queues independent tasks in parallel when capacity permits and holds back tasks with overlapping allowed files. Check all tasks, then click **Approve plan** and open **Work**.
 
 ## 4. Run the work
@@ -187,6 +207,7 @@ Click **Start work** to run the approved queue. Dalang uses a separate Git workt
 ![Work view showing the wayang stage and activity feed](images/work.webp)
 
 - When **Message to the running agent** appears, use it to add a clarification to the active task. Claude and Codex support this with their session protocols.
+- Each running executor or reviewer has a live block under the stage: the current step and its target, finished steps with their duration, the agent's progress notes, and the technical log.
 - Use **Stop** to interrupt an individual task or **Stop all runs** for the queue. Stopping a parent task also stops its delegated subtasks. Use **Resume session** when available to continue a stopped task with its existing worktree and conversation.
 - If a provider fails during coding and a backup is available, the backup gets recent run events and a partial diff along with the task brief.
 - During execution, a running executor can split independent parts of its task onto other profiles or providers via DALANG's local MCP server (`delegate_task`, `task_status`, `task_cancel`). Each subtask runs in its own worktree branched from the parent branch, passes verify and automated review, and merges back into the parent branch so the parent's review and Gate 2 diff include the combined result. Delegated subtasks appear under their parent task in **Tasks & live logs** and **Dependency graph**. Delegation is available to Claude Code and Codex executors; Antigravity cannot receive a per-run MCP server, so its executors work without the delegation tools. Native CLI subagents (Claude `Task` tool calls and Antigravity batches) appear read-only in the run inspector.
@@ -194,9 +215,23 @@ Click **Start work** to run the approved queue. Dalang uses a separate Git workt
 - To restore a pre-run state, select the run and use **Rollback to pre-run checkpoint**. Dalang can refuse a rollback when it would lose uncommitted work or commits made outside Dalang. [Rollback troubleshooting](TROUBLESHOOTING.md)
 - If the sandbox is unavailable, see **Config → Security** for platform setup. Dalang asks for explicit confirmation before running tasks without filesystem confinement. [Sandbox and permissions](SANDBOX.md)
 
+## What later tasks learn from earlier ones
+
+- **Shared decisions and findings.** An executor can report decisions it made and traps it found. DALANG keeps them per session, and a later task receives the ones that match its files or goal, within a size limit. They are listed above the session in the browser and by `/context`. Remove any that are wrong; a removed item is not stored again. Nothing is written into your repository.
+- **Research before editing.** For a medium or high task the executor is asked to write down what it understands, which files it will change, and the edge cases before editing. The reviewer receives the note. DALANG says when the note was skipped or written afterwards. It cannot force an agent to write it first.
+- **Handoff notes.** When a task stops, fails, changes provider, ends a fix round, or is cut off by a restart, DALANG records what is done, what is left, and why. The next attempt on that work receives the notes. Retry, reject, discard, and rollback throw the work away, so they also drop its notes and shared items.
+
+Each executor prompt is limited to 24,000 characters. Shared items, handoff notes, and long verify output are shortened first; the result format is never cut.
+
 ## 5. Review and merge
 
 When an executor needs a file outside the task's allowed files, it asks instead of changing it, and Dalang shows the request: allow the files (`y` in the room, **Allow these files and continue** in the web UI) and the task continues with them. A task that a Dalang restart cut short continues by itself after the restart.
+
+A finished or failed task shows one summary block: the outcome, what was done, the changed files with line counts, the verify and review results, the duration, and what happens next. When a run ends or stops, one closing note repeats the outcome with a line per task.
+
+The Lead also checks in at four moments: a task fails, a task fails its last review, an integration check fails, or the run ends. It gets one read-only turn to assess the state and propose next steps. It changes nothing without your approval. This uses Lead quota only at those moments, and is skipped when the Lead is already busy.
+
+A `low` complexity task, and any Quick task, gets one review round. If that review fails, the task stops at the merge question with the findings, and you decide whether to continue it.
 
 After an executor finishes, Dalang runs the task’s verification (or records it as skipped when the task has no verify command) and an automated review. Open **Review & merge** and select a task. Read the review findings, open **Show verify output**, and inspect the **Branch diff** before deciding. An answer task shows **Task answer** instead of a diff.
 
@@ -206,7 +241,7 @@ After an executor finishes, Dalang runs the task’s verification (or records it
 - **Continue a task that stopped short.** After the last review round, or after a failed or stopped run, the room asks whether to continue the task on the work it already has (`y`). The web UI shows **Continue fixing** on the task's latest report, and **Resume session** in Work. The branch and worktree stay, the executor gets every open review finding, and verify, review, and the merge question run again. **Retry** starts the task over and drops that work. A reviewer profile allows up to 6 review rounds before a task stops.
 - **Accept answer** (answer tasks) saves the answer to `.dalang/answers/<task-id>.md` and the session history and removes the task worktree. Nothing is merged, and an answer task cannot be pushed.
 - **Reject and send back** lets you leave feedback and optionally requeue the task for another attempt.
-- Set the **Integration command** for project-wide checks, such as `npm test`. Run it after a merge using the checkbox, or manually with **Run integration suite**.
+- Set the **Integration command** for project-wide checks, such as `npm test`. Run it after a merge using the checkbox, or manually with **Run integration suite**. Every run posts its result in the chat. A failure shows the command, the exit code, the end of the output, and the workspace packages that did not run. When the failure comes from the sandbox itself (for example a test that starts its own sandbox), Dalang says so and does not blame the merged code. You can then approve one run outside the sandbox, with **Approve & run outside sandbox** or `/integration --outside-sandbox`. That run has direct access to your files; Dalang never does it on its own. [Sandbox and permissions](SANDBOX.md)
 
 ### Workspace projects with nested repositories
 
@@ -239,6 +274,12 @@ In **Remote push and pull request**, select the Git remote (usually `origin`). A
 
 ![Statistics overview showing runs, token usage, and estimated costs](images/statistics.webp)
 
+Each run also records how long setup, waiting for an agent slot, the agent, verify, and review took. A run's duration does not include its slot wait. See the split with `/work` or `/stats`, in the run inspector in **Work**, and per project in **Statistics**.
+
+### Report a problem
+
+Open **Config → About → Report a problem**, or run `/triage [problem]` in the room. Dalang collects its version, your operating system, checks like those of `dalang doctor`, each agent CLI's version and whether it is signed in, the end of the background server log with credentials redacted, and a summary of recorded CLI sessions if `DALANG_RECORD_DIR` is set. You see the report before anything is sent. After you approve, a read-only Ask session sends it to your Lead's AI provider. The agent is told to ask you before it opens an issue anywhere. Check the report for project details you would not share.
+
 The provider limits bar shows the tightest five-hour and weekly windows each installed CLI reports. **Details** lists the available windows, reset times when reported, and a refresh button. Dalang refreshes when a run finishes and every five minutes while the page is visible. Choose three, five, or ten minutes in **Config → General**. [Providers and accounts](PROVIDERS.md)
 
 When DALANG login is enabled, use the **Sign out** icon on the far right of the sidebar footer. [Set or disable the app password](INSTALL.md#require-a-dalang-password)
@@ -248,7 +289,7 @@ When DALANG login is enabled, use the **Sign out** icon on the far right of the 
 Open **Config → Automation** to run tasks without opening the browser.
 
 - **Schedules:** enter a 5-field cron expression in local time (for example `0 2 * * *` or `@daily`), a task title, instructions, **Task output** (project files or a standalone answer), allowed files, acceptance criteria, and an optional verify command. When the schedule is due, DALANG starts a Quick session and runs the task through the worktree, verify, and review steps. With auto-merge on, a passing task merges by itself; otherwise it waits in **Review & merge**. A schedule that comes due while another session has unfinished work is skipped and recorded in the run history.
-- **Webhooks:** a webhook automation gets a `/api/webhooks/<token>` URL and a signing secret that is shown once. Send the current Unix time in `X-Dalang-Timestamp`, and in `X-Dalang-Signature-256` send `sha256=` followed by the HMAC-SHA256 of `<timestamp>.<raw body>`. A timestamp more than 5 minutes from the DALANG machine's clock is refused, and so is a request that already started a run. `X-Hub-Signature-256` (HMAC of the body alone, as GitHub sends it) is also accepted; it has no timestamp, so DALANG refuses a repeat of the same signed body for 24 hours, until it restarts. A delivery that was skipped can be sent again. `{{event}}` in the instructions becomes the `X-Dalang-Event` or `X-GitHub-Event` header. The body reaches the executor only where the instructions contain `{{payload}}`, inside a block marked as data; without `{{payload}}`, the body is kept in the run history but not sent to the executor.
+- **Webhooks:** a webhook automation gets a `/api/webhooks/<token>` URL and a signing secret that is shown once. Send the current Unix time in `X-Dalang-Timestamp`, and in `X-Dalang-Signature-256` send `sha256=` followed by the HMAC-SHA256 of `<timestamp>.<raw body>`. A timestamp more than 5 minutes from the DALANG machine's clock is refused, and so is a request that already started a run. `X-Hub-Signature-256` (HMAC of the body alone, as GitHub sends it) is also accepted; it has no timestamp, so DALANG refuses a repeat of the same signed body for 24 hours, also after a restart. After those 24 hours the same signed body would start a run again, so prefer the timestamped scheme where you control the sender. `X-Dalang-Delivery` or `X-GitHub-Delivery` is optional: a repeat of a known delivery ID returns the run it already started. The ID is not signed, so it never lets a used signature start a new run. A delivery that was skipped can be sent again. `{{event}}` in the instructions becomes the `X-Dalang-Event` or `X-GitHub-Event` header. The body reaches the executor only where the instructions contain `{{payload}}`, inside a block marked as data; without `{{payload}}`, the body is kept in the run history but not sent to the executor.
 
   ```bash
   BODY='{"tag":"v1.2.0"}'
