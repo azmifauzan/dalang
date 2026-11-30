@@ -39,7 +39,7 @@ export class RunOutputHub {
   subscribe(sink: Sink, runId: string): void {
     let runs = this.subscribers.get(sink);
     if (!runs) this.subscribers.set(sink, runs = new Map());
-    if (!runs.has(runId)) runs.set(runId, this.tails.get(runId)?.first ?? 0);
+    if (!runs.has(runId)) runs.set(runId, 0);
     if (!this.timer) {
       this.timer = setInterval(() => this.flush(), 100);
       this.timer.unref?.();
@@ -56,17 +56,43 @@ export class RunOutputHub {
     }
   }
 
-  flush(): void {
-    for (const [sink, runs] of this.subscribers) {
+  clear(): void {
+    this.subscribers.clear();
+    this.tails.clear();
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  flush(filter?: { sink?: Sink; runId?: string }): void {
+    const entries: Array<[Sink, Map<string, number>]> = filter?.sink
+      ? (this.subscribers.has(filter.sink) ? [[filter.sink, this.subscribers.get(filter.sink)!]] : [])
+      : Array.from(this.subscribers.entries());
+    for (const [sink, runs] of entries) {
       if (sink.bufferedAmount > MAX_BUFFERED) continue;
-      for (const [runId, cursor] of runs) {
-        if (sink.bufferedAmount > MAX_BUFFERED) break;
+      const targets: Array<[string, number]> = filter?.runId
+        ? (runs.has(filter.runId) ? [[filter.runId, runs.get(filter.runId)!]] : [])
+        : Array.from(runs.entries());
+      for (const [runId, cursor] of targets) {
+        if (!this.subscribers.has(sink) || sink.bufferedAmount > MAX_BUFFERED) break;
         const tail = this.tails.get(runId);
         if (!tail || cursor >= tail.next) continue;
         const reset = cursor < tail.first;
         const events = tail.events.slice(Math.max(0, cursor - tail.first));
+        if (events.length === 0) continue;
+        const first = events[0]!;
         try {
-          sink.send(JSON.stringify({ type: 'run.output', runId, projectId: events[0]!.projectId, taskId: events[0]!.taskId, lines: events.map((event) => event.line), reset }));
+          sink.send(JSON.stringify({
+            type: 'run.output',
+            runId,
+            projectId: first.projectId,
+            ...(first.sessionId ? { sessionId: first.sessionId } : {}),
+            taskId: first.taskId,
+            lines: events.map((event) => event.line),
+            reset,
+          }));
+          if (!this.subscribers.has(sink)) break;
           runs.set(runId, tail.next);
         } catch {
           this.unsubscribe(sink);

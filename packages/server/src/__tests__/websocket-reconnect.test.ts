@@ -304,24 +304,52 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
     log('p1', 'r1', 'secret-one');
     log('p2', 'r2', 'secret-two');
     await new Promise((resolve) => setTimeout(resolve, 150));
-    expect(framesA.join('')).not.toContain('secret');
-    expect(framesB.join('')).not.toContain('secret');
+    expect(framesA).toHaveLength(0);
+    expect(framesB).toHaveLength(0);
+    // Project-scoped lead logs stay isolated across projects too.
+    server.events.emitEvent({ type: 'lead.log', projectId: 'p1', sessionId: 's1', phase: 'ask', line: 'lead-one' });
+    server.events.emitEvent({ type: 'lead.log', projectId: 'p2', sessionId: 's2', phase: 'ask', line: 'lead-two' });
+    await waitFor(() => framesA.join('').includes('lead-one') && framesB.join('').includes('lead-two'));
+    expect(framesA.join('')).not.toContain('lead-two');
+    expect(framesB.join('')).not.toContain('lead-one');
+    // Subscribing to a valid run in the subscribed project delivers only that run's log.
     send(a, { type: 'run.subscribe', runId: 'r1' });
     send(b, { type: 'run.subscribe', runId: 'r2' });
     await waitFor(() => framesA.join('').includes('secret-one') && framesB.join('').includes('secret-two'));
     expect(framesA.join('')).not.toContain('secret-two');
     expect(framesB.join('')).not.toContain('secret-one');
+    // Unsubscribing from a run stops further log delivery for that run.
     send(a, { type: 'run.unsubscribe', runId: 'r1' });
     await new Promise((resolve) => setTimeout(resolve, 30));
     log('p1', 'r1', 'after-unsubscribe');
     await new Promise((resolve) => setTimeout(resolve, 150));
     expect(framesA.join('')).not.toContain('after-unsubscribe');
+    // Re-subscribe to r1, then switch projects WITHOUT unsubscribing r1 first: zero bytes from p1/r1 must leak.
+    send(a, { type: 'run.subscribe', runId: 'r1' });
+    await new Promise((resolve) => setTimeout(resolve, 30));
     send(a, { type: 'project.subscribe', projectId: 'p2' });
     send(a, { type: 'run.subscribe', runId: 'r2' });
     await waitFor(() => framesA.join('').includes('secret-two'));
+    const countBeforeP1Emit = framesA.length;
     log('p1', 'r1', 'after-switch');
+    server.events.emitEvent({ type: 'lead.log', projectId: 'p1', sessionId: 's1', phase: 'ask', line: 'lead-after-switch' });
     await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(framesA).toHaveLength(countBeforeP1Emit);
     expect(framesA.join('')).not.toContain('after-switch');
+    expect(framesA.join('')).not.toContain('lead-after-switch');
+    // Project unsubscribe drops both project and run subscriptions while keeping global events.
+    send(a, { type: 'project.unsubscribe' });
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    const countAfterUnsub = framesA.length;
+    log('p2', 'r2', 'after-project-unsub');
+    await waitFor(() => framesB.join('').includes('after-project-unsub'));
+    expect(framesA).toHaveLength(countAfterUnsub);
+    server.events.emitEvent({ type: 'provider.updated', provider: 'codex' });
+    await waitFor(() => framesA.join('').includes('provider.updated'));
+    // Subscribing to a missing project clears prior subscriptions and rejects runs.
+    send(a, { type: 'project.subscribe', projectId: 'p2' });
+    send(a, { type: 'run.subscribe', runId: 'r2' });
+    await new Promise((resolve) => setTimeout(resolve, 30));
     send(a, { type: 'project.subscribe', projectId: 'missing' });
     send(a, { type: 'run.subscribe', runId: 'r2' });
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -434,25 +462,37 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
     }
   });
 
-  it('closes sockets with 4401 on access revocation while heartbeat is enabled and stops idle heartbeat timers', async () => {
+  it('closes sockets with 4401 on access revocation while heartbeat is enabled and stops idle heartbeat and hub timers', async () => {
     const HEARTBEAT_MS = 60;
     const origSetInterval = globalThis.setInterval;
     const origClearInterval = globalThis.clearInterval;
     const activeTimers = new Set<ReturnType<typeof setInterval>>();
+    const activeHubTimers = new Set<ReturnType<typeof setInterval>>();
 
     globalThis.setInterval = ((...args: Parameters<typeof setInterval>) => {
       const handle = origSetInterval(...args);
       if (args[1] === HEARTBEAT_MS) activeTimers.add(handle);
+      if (args[1] === 100) activeHubTimers.add(handle);
       return handle;
     }) as typeof setInterval;
     globalThis.clearInterval = ((handle: Parameters<typeof clearInterval>[0]) => {
-      if (handle) activeTimers.delete(handle as ReturnType<typeof setInterval>);
+      if (handle) {
+        activeTimers.delete(handle as ReturnType<typeof setInterval>);
+        activeHubTimers.delete(handle as ReturnType<typeof setInterval>);
+      }
       return origClearInterval(handle);
     }) as typeof clearInterval;
 
     try {
+      const dbPath = path.join(makeTempDir('ws-auth-'), 'auth.db');
+      const seeded = openDatabase(dbPath);
+      seeded.sqlite.pragma('foreign_keys = OFF');
+      seeded.sqlite.prepare("INSERT INTO projects (id, name, path, created_at, updated_at) VALUES ('p-auth', 'auth', '/auth', 'now', 'now')").run();
+      seeded.sqlite.prepare("INSERT INTO runs (id, project_id, task_id, profile_id, provider, started_at, log_path) VALUES ('r-auth', 'p-auth', 'task', 'profile', 'test', 'now', 'log')").run();
+      seeded.close();
+
       const server = await createDalangServer({
-        dbPath: ':memory:',
+        dbPath,
         enableScheduler: false,
         wsHeartbeatIntervalMs: HEARTBEAT_MS,
       });
@@ -474,10 +514,19 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       expect((await ws1Closed)[0]).toBe(4401);
       expect(activeTimers.size).toBe(0);
 
+      // Unauthenticated WS upgrade is rejected once auth is enabled.
+      await expect(app.injectWS('/ws', { headers: { host: 'localhost' } })).rejects.toThrow();
+
       const cookie = String(enabled.headers['set-cookie']).split(';')[0];
       const ws2 = await app.injectWS('/ws', { headers: { host: 'localhost', cookie } });
+      const ws2Frames: string[] = [];
+      ws2.on('message', (data: Buffer) => ws2Frames.push(data.toString()));
       const ws2Closed = once(ws2, 'close');
       expect(activeTimers.size).toBe(1);
+
+      ws2.send(JSON.stringify({ type: 'project.subscribe', projectId: 'p-auth' }));
+      ws2.send(JSON.stringify({ type: 'run.subscribe', runId: 'r-auth' }));
+      await waitFor(() => activeHubTimers.size === 1, 2000, 'hub timer active for subscribed socket');
 
       const logout = await app.inject({
         method: 'POST',
@@ -487,6 +536,11 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       expect(logout.statusCode).toBe(200);
       expect((await ws2Closed)[0]).toBe(4401);
       expect(activeTimers.size).toBe(0);
+      expect(activeHubTimers.size).toBe(0);
+
+      server.events.emitEvent({ type: 'run.log', projectId: 'p-auth', taskId: 'task', runId: 'r-auth', line: 'after-logout' });
+      await new Promise((r) => setTimeout(r, 150));
+      expect(ws2Frames.join('')).not.toContain('after-logout');
     } finally {
       globalThis.setInterval = origSetInterval;
       globalThis.clearInterval = origClearInterval;
@@ -776,6 +830,17 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       );
 
       // Drop the live WebSocket and start Turn 2 while disconnected so lead.turn_started is missed.
+      let projectResubscribed = false;
+      server2.app.websocketServer.once('connection', (client: { on: (event: string, listener: (data: Buffer) => void) => void }) => {
+        client.on('message', (data) => {
+          try {
+            const message = JSON.parse(data.toString()) as { type?: string; projectId?: string };
+            if (message.type === 'project.subscribe' && message.projectId === p1.id) projectResubscribed = true;
+          } catch {
+            // Ignore unrelated frames.
+          }
+        });
+      });
       for (const client of server2.app.websocketServer.clients) {
         client.terminate();
       }
@@ -790,7 +855,7 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       });
 
       // Wait for browser reconnect, then stream Turn 2's live text.
-      await waitFor(() => server2.app.websocketServer.clients.size === 1, 8000, 'WS reconnected during Turn 2');
+      await waitFor(() => server2.app.websocketServer.clients.size === 1 && projectResubscribed, 8000, 'WS reconnected and subscribed during Turn 2');
       server2.events.emitEvent({
         type: 'lead.log',
         projectId: p1.id,

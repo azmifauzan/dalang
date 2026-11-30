@@ -671,7 +671,9 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             qc.invalidateQueries({ queryKey: ['sessions', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['projects'] });
           } else if (msg.type === 'run.started' && msg.projectId && msg.runId) {
-            socket.send(JSON.stringify({ type: 'run.subscribe', runId: msg.runId }));
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({ type: 'run.subscribe', runId: msg.runId }));
+            }
             const provider = msg.provider as ProviderId | undefined;
             const profileName = msg.profileName ?? 'executor';
             runMetaByRunIdRef.current[msg.runId] = {
@@ -713,7 +715,9 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             }
           } else if (msg.type === 'run.finished' && msg.projectId) {
             if (msg.runId) {
-              socket.send(JSON.stringify({ type: 'run.unsubscribe', runId: msg.runId }));
+              if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: 'run.unsubscribe', runId: msg.runId }));
+              }
               setRunTurnsByRunId(({ [msg.runId!]: _finished, ...rest }) => rest);
             }
             refreshUsageAfterRun();

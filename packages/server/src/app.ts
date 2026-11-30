@@ -350,7 +350,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
   const outputHub = new RunOutputHub();
   const stopOutputHub = events.onEvent((event) => {
     if (event.type === 'run.log') outputHub.append(event);
-    if (event.type === 'run.finished') outputHub.flush();
+    if (event.type === 'run.finished') outputHub.flush({ runId: event.runId });
   });
   const projectExists = conn.sqlite.prepare('SELECT 1 FROM projects WHERE id = ?');
   const runExists = conn.sqlite.prepare('SELECT status FROM runs WHERE id = ? AND project_id = ?');
@@ -423,6 +423,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     wsClosing = true;
     stopWsHeartbeat();
     stopOutputHub();
+    outputHub.clear();
   });
 
   app.get('/ws', { websocket: true }, (socket, req) => {
@@ -459,7 +460,11 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
       send: (data: string) => {
         if (!auth.canAccess(req)) {
           entry.cleanup();
-          socket.close(4401);
+          try {
+            socket.close(4401);
+          } catch {
+            // ignore
+          }
           return;
         }
         if (socket.readyState === socket.OPEN) socket.send(data);
@@ -493,7 +498,17 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     ensureWsHeartbeat();
 
     socket.on('message', (data: Buffer, isBinary: boolean) => {
-      if (cleaned || isBinary || !auth.canAccess(req) || data.length > 4096) return;
+      if (cleaned) return;
+      if (!auth.canAccess(req)) {
+        entry.cleanup();
+        try {
+          socket.close(4401);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      if (isBinary || data.length > 4096) return;
       try {
         const parsed = WebSocketCommandSchema.safeParse(JSON.parse(data.toString()));
         if (!parsed.success) return;
@@ -510,7 +525,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
           const run = runExists.get(command.runId, projectId) as { status: string } | undefined;
           if (run) {
             outputHub.subscribe(sink, command.runId);
-            if (run.status !== 'running') outputHub.flush();
+            if (run.status !== 'running') outputHub.flush({ sink, runId: command.runId });
           }
         }
       } catch {
