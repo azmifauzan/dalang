@@ -309,6 +309,9 @@ export class CodexAdapter implements CliAdapter {
   }
 
   async runTurn(options: AdapterTurnOptions): Promise<AdapterTurnResult> {
+    const onTurnStarted = options.onTurnStarted;
+    let started = false;
+    options = { ...options, onTurnStarted: () => { if (!started) { started = true; onTurnStarted?.(); } } };
     const binaryPath = await this.runner.which(this.binary);
     if (!binaryPath) {
       throw new Error('Codex CLI (codex) is not installed');
@@ -405,6 +408,7 @@ export class CodexAdapter implements CliAdapter {
           if (!trimmed.startsWith('{')) return;
           try {
             const ev = JSON.parse(trimmed) as Record<string, unknown>;
+            if (ev.type === 'turn.started') options.onTurnStarted?.();
             if (ev.type === 'thread.started' && typeof ev.thread_id === 'string') {
               sessionId = ev.thread_id;
             }
@@ -502,6 +506,21 @@ export class CodexAdapter implements CliAdapter {
     const completion = new Promise<Record<string, unknown>>((resolve) => { complete = resolve; });
     const messages: string[] = [];
     let streamItemId: string | null = null;
+    const commandBuffers = new Map<string, string>();
+    const token = options.mcp?.bearerToken;
+    const emitCommandOutput = (itemId: string, delta: string, done = false) => {
+      const output = redactSecrets((commandBuffers.get(itemId) ?? '') + delta, secrets);
+      let held = 0;
+      if (!done && token && token.length >= 8) {
+        for (let length = Math.min(token.length - 1, output.length); length > 0; length--) {
+          if (output.endsWith(token.slice(0, length))) { held = length; break; }
+        }
+      }
+      const safe = held ? output.slice(0, -held) : output;
+      if (held) commandBuffers.set(itemId, output.slice(-held));
+      else commandBuffers.delete(itemId);
+      if (safe) options.onLogLine?.(redactSecrets(JSON.stringify({ type: 'item.command_output.delta', item_id: itemId, delta: safe }), secrets));
+    };
     let usage: TurnTokenUsage | undefined;
     let usageBefore: Record<string, number> | undefined;
     let lastProviderError = '';
@@ -523,6 +542,11 @@ export class CodexAdapter implements CliAdapter {
         },
       }, (method, params) => {
         if (params.threadId !== sessionId) return;
+        if (method === 'turn/started' && submitted) options.onTurnStarted?.();
+        if (method === 'item/commandExecution/outputDelta' && submitted && typeof params.itemId === 'string' && typeof params.delta === 'string') {
+          emitCommandOutput(params.itemId, params.delta);
+          return;
+        }
         if (method === 'error' && (!turnId || params.turnId === turnId)) {
           const error = object(params.error);
           lastProviderError = [error.message, error.additionalDetails]
@@ -550,6 +574,9 @@ export class CodexAdapter implements CliAdapter {
         }
         if (method === 'item/completed' || method === 'item/started') {
           const item = object(params.item);
+          if (method === 'item/completed' && item.type === 'commandExecution' && typeof item.id === 'string') {
+            emitCommandOutput(item.id, '', true);
+          }
           if (item.type === 'userMessage') return;
           if (method === 'item/completed' && item.type === 'agentMessage' && typeof item.text === 'string') {
             messages.push(redactSecrets(item.text, secrets));
@@ -610,6 +637,7 @@ export class CodexAdapter implements CliAdapter {
         const activeId = object(started.turn).id;
         if (typeof activeId !== 'string') throw new Error('Codex did not return a turn ID.');
         turnId = activeId;
+        options.onTurnStarted?.();
         options.onControls?.({
           steer: async (text) => {
             await rpc.request('turn/steer', { threadId: id, expectedTurnId: activeId, input: [textInput(text)] });

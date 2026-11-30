@@ -392,6 +392,7 @@ export class ClaudeCodeAdapter implements CliAdapter {
   }
 
   async runTurn(options: AdapterTurnOptions): Promise<AdapterTurnResult> {
+    let started = false;
     const binaryPath = await this.runner.which(this.binary);
     if (!binaryPath) {
       throw new Error('Claude Code CLI (claude) is not installed');
@@ -525,6 +526,10 @@ export class ClaudeCodeAdapter implements CliAdapter {
           if (!trimmed.startsWith('{')) return;
           try {
             const ev = JSON.parse(trimmed) as Record<string, unknown>;
+            if (!started && ev.type === 'system' && ev.subtype === 'init') {
+              started = true;
+              options.onTurnStarted?.();
+            }
             if (typeof ev.session_id === 'string' && ev.session_id) {
               sessionId = ev.session_id;
             }
