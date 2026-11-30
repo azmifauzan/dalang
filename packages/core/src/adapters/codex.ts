@@ -118,6 +118,8 @@ export function parseCodexModelsJson(stdout: string): ProviderModelInfo[] {
   }
 }
 
+const USAGE_KEYS = ['inputTokens', 'cachedInputTokens', 'cacheWriteInputTokens', 'outputTokens'] as const;
+
 export function accumulateCodexUsage(
   acc: TurnTokenUsage,
   usageObj: Record<string, unknown>,
@@ -501,6 +503,7 @@ export class CodexAdapter implements CliAdapter {
     const messages: string[] = [];
     let streamItemId: string | null = null;
     let usage: TurnTokenUsage | undefined;
+    let usageBefore: Record<string, number> | undefined;
     let lastProviderError = '';
     let rateLimitReason: string | undefined;
     let stderr = '';
@@ -554,15 +557,28 @@ export class CodexAdapter implements CliAdapter {
           const type = typeof item.type === 'string' ? item.type.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase()) : item.type;
           log({ type: method.replace('/', '.'), item: { ...item, type, aggregated_output: item.aggregatedOutput } });
         }
-        if (method === 'thread/tokenUsage/updated') {
-          const last = object(object(params.tokenUsage).last);
-          const count = (key: string) => typeof last[key] === 'number' ? last[key] as number : 0;
+        // Before turn/start there is nothing of this turn to count.
+        if (method === 'thread/tokenUsage/updated' && submitted) {
+          const reported = object(params.tokenUsage);
+          const last = object(reported.last);
+          const total = object(reported.total);
+          const count = (source: Record<string, unknown>, key: string) => typeof source[key] === 'number' ? source[key] as number : 0;
           if (Object.keys(last).length) {
-            usage = {
-              inputTokens: count('inputTokens'), outputTokens: count('outputTokens'),
-              cacheReadTokens: count('cachedInputTokens'), cacheWriteTokens: count('cacheWriteInputTokens'),
-              model: options.model, costUsd: null,
-            };
+            // `last` is one model request and `total` the whole thread. This turn is what `total`
+            // gained since just before its first request; a repeated update changes nothing.
+            const hasTotal = Object.keys(total).length > 0;
+            if (hasTotal) usageBefore ??= Object.fromEntries(USAGE_KEYS.map((key) => [key, count(total, key) - count(last, key)]));
+            const ofTurn = (key: string) => hasTotal ? Math.max(0, count(total, key) - (usageBefore?.[key] ?? 0)) : count(last, key);
+            usage = accumulateCodexUsage(
+              { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, costUsd: null, model: options.model },
+              {
+                input_tokens: ofTurn('inputTokens'),
+                cached_input_tokens: ofTurn('cachedInputTokens'),
+                cache_write_input_tokens: ofTurn('cacheWriteInputTokens'),
+                output_tokens: ofTurn('outputTokens'),
+              },
+              options.model,
+            );
           }
         }
       }, async (rpc) => {
