@@ -525,6 +525,74 @@ export function buildTranscriptFromRecordings(recordings, options = {}) {
   };
 }
 
+// All timings are elapsed from runner invocation, not from the user action.
+export function measureRecordings(recordings) {
+  const groups = new Map();
+  const value = (v, allowed) => allowed.includes(v) ? v : 'unknown';
+  const metric = (values) => {
+    const sorted = values.filter(isFiniteNonNegativeNumber).sort((a, b) => a - b);
+    return { n: sorted.length, p50_ms: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null,
+      max_ms: sorted.length ? sorted[sorted.length - 1] : null };
+  };
+  for (const r of recordings) {
+    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
+    const provider = value(r.provider, ['claude-code', 'codex', 'antigravity']);
+    const probe = !isTurnRecording(r);
+    const lines = Array.isArray(r.events) ? r.events.filter((e) => e?.direction === 'stdout').map((e) => e.data) : r.stdoutLines;
+    const protocolFailed = Array.isArray(lines) && lines.some((line) => {
+      if (typeof line !== 'string') return false;
+      const f = parseFrame(line);
+      return f && typeof f === 'object' && ((f.type === 'result' && (f.is_error === true || (typeof f.subtype === 'string' && f.subtype.startsWith('error')))) || (f.method === 'turn/completed' && f.params?.turn?.status === 'failed') || f.type === 'turn.failed');
+    });
+    const status = probe ? 'probe' : protocolFailed || r.timedOut || r.idleTimedOut || r.aborted || (typeof r.exitCode === 'number' && r.exitCode !== 0)
+      ? 'failed' : r.exitCode === 0 ? 'success' : 'unknown';
+    const writes = Array.isArray(r.events) ? r.events.filter((e) => e?.direction === 'stdin') : r.stdinWrites;
+    const frames = reassembleStdinWrites(writes).map((w) => ({ ...w, frame: parseFrame(w.data) }));
+    const methods = frames.map((w) => w.frame?.method);
+    const args = Array.isArray(r.args) ? r.args : [];
+    const turn = methods.some((m) => ['thread/resume', 'session/resume', 'session/load'].includes(m)) || args.includes('--resume') || args.includes('resume')
+      ? 'resumed' : methods.some((m) => ['thread/start', 'session/new'].includes(m)) ? 'first' : 'unknown';
+    const key = { provider, path: value(r.path, ['ask', 'quick', 'full']), surface: value(r.surface, ['room', 'web']), turn, status };
+    const id = JSON.stringify(key);
+    if (!groups.has(id)) groups.set(id, { ...key, samples: 0, first_output: [], first_token: [], first_answer: [], startup_initialize: [], total_values: [] });
+    const group = groups.get(id);
+    group.samples++;
+    if (status !== 'success') continue;
+    const outputs = Array.isArray(r.events) ? r.events.filter((e) => e?.direction === 'stdout').map((e) => ({ data: e.data, atMs: e.atMs }))
+      : (Array.isArray(r.stdoutLines) ? r.stdoutLines.map((data, i) => ({ data, atMs: r.stdoutTimesMs?.[i] })) : []);
+    const first = isFiniteNonNegativeNumber(r.firstStdoutMs) ? r.firstStdoutMs : outputs[0]?.atMs;
+    group.first_output.push(first);
+    let answerFound = false;
+    let tokenFound = false;
+    for (const output of outputs) {
+      if (typeof output.data !== 'string') continue;
+      const f = parseFrame(output.data);
+      if (!f || typeof f !== 'object') continue;
+      const delta = provider === 'claude-code' ? f.type === 'stream_event' && f.event?.type === 'content_block_delta' && f.event?.delta?.type === 'text_delta' && f.event.delta.text
+        : provider === 'codex' ? f.method === 'item/agentMessage/delta' && f.params?.delta
+        : provider === 'antigravity' && f.method === 'session/update' && f.params?.update?.sessionUpdate === 'agent_message_chunk' && f.params.update.content?.text;
+      const completed = provider === 'claude-code' ? (f.type === 'assistant' && Array.isArray(f.message?.content) && f.message.content.some((c) => c?.type === 'text' && c.text)) || (f.type === 'result' && f.subtype === 'success' && f.result)
+        : provider === 'codex' && ((f.type === 'item.completed' && f.item?.type === 'agent_message' && f.item.text) || (f.method === 'item/completed' && f.params?.item?.type === 'agentMessage' && f.params.item.text));
+      if (!answerFound && (delta || completed)) { group.first_answer.push(output.atMs); answerFound = true; }
+      if (!tokenFound && delta) { group.first_token.push(output.atMs); tokenFound = true; }
+    }
+    const init = frames.find((w) => w.frame?.method === 'initialize' && w.frame.id !== undefined && isFiniteNonNegativeNumber(w.atMs));
+    if (init) {
+      const response = outputs.find((o) => {
+        if (!isFiniteNonNegativeNumber(o.atMs) || o.atMs <= init.atMs || typeof o.data !== 'string') return false;
+        const f = parseFrame(o.data);
+        return f && typeof f === 'object' && f.id === init.frame.id && f.result !== undefined;
+      });
+      if (response) group.startup_initialize.push(response.atMs);
+    }
+    group.total_values.push(r.durationMs);
+  }
+  return [...groups.values()].map(({ first_output, first_token, first_answer, startup_initialize, total_values, ...group }) => ({
+    ...group, first_output: metric(first_output), first_token: metric(first_token), first_answer: metric(first_answer),
+    total: metric(total_values), startup_initialize: metric(startup_initialize),
+  }));
+}
+
 function main() {
   const [cmd, dir, name, ...rest] = process.argv.slice(2);
   if (!cmd || !dir || !fs.existsSync(dir)) {
@@ -532,7 +600,7 @@ function main() {
     process.exit(2);
   }
 
-  const recordings = fs
+  const recordings = cmd === 'measure' ? [] : fs
     .readdirSync(dir)
     .filter((f) => f.endsWith('.json'))
     .sort()
@@ -543,7 +611,15 @@ function main() {
     return v.length ? v[Math.min(v.length - 1, Math.floor((p / 100) * v.length))] : null;
   };
 
-  if (cmd === 'summary') {
+  if (cmd === 'measure') {
+    if (!name || !fs.existsSync(name)) { console.error('usage: recordings.mjs measure <baseline-dir> <v0.16-dir>'); process.exit(2); }
+    const read = (directory) => fs.readdirSync(directory).filter((f) => f.endsWith('.json')).sort().map((f) => {
+      try { return JSON.parse(fs.readFileSync(path.join(directory, f), 'utf8')); } catch { return null; }
+    });
+    const baseline = read(dir);
+    const current = read(name);
+    process.stdout.write(`${JSON.stringify({ baseline: { invalid: baseline.filter((r) => !r || typeof r !== 'object' || Array.isArray(r)).length, groups: measureRecordings(baseline) }, v016: { invalid: current.filter((r) => !r || typeof r !== 'object' || Array.isArray(r)).length, groups: measureRecordings(current) } }, null, 2)}\n`);
+  } else if (cmd === 'summary') {
     const groups = new Map();
     for (const r of recordings) {
       const args = Array.isArray(r.args) ? r.args : [];

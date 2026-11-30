@@ -744,3 +744,57 @@ describe('recordings.mjs linear replay converter', () => {
     expect(cliRes.stderr).toMatch(/01-ambiguous\.json.*ambiguous cross-direction ordering at 10ms/i);
   });
 });
+
+describe('offline latency comparison', () => {
+  it('reports only aggregate protocol timings and coverage for all providers and legacy recordings', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalang-measure-'));
+    try {
+      const baseline = path.join(root, 'baseline');
+      const current = path.join(root, 'current');
+      fs.mkdirSync(baseline);
+      fs.mkdirSync(current);
+      const fixture = JSON.parse(fs.readFileSync(path.join(here, 'fixtures/replays/session-protocols.json'), 'utf8')) as {
+        turns: Array<{ match: { provider: string }; entries: Array<{ type: string; frame?: unknown }> }>;
+      };
+      for (const [i, turn] of fixture.turns.entries()) {
+        let time = 0;
+        const events = turn.entries.filter((e) => e.type !== 'exit').map((e) => ({
+          direction: e.type === 'expect_outbound' ? 'stdin' : 'stdout',
+          atMs: time += 10,
+          data: JSON.stringify(e.frame) + (e.type === 'expect_outbound' ? '\n' : ''),
+        }));
+        fs.writeFileSync(path.join(baseline, `${i}.json`), JSON.stringify({
+          provider: turn.match.provider, args: [], events, exitCode: 0, durationMs: time + 5,
+          path: 'ask', surface: 'room', promptHead: TOKEN,
+        }));
+      }
+      fs.writeFileSync(path.join(current, 'legacy.json'), JSON.stringify({ provider: 'codex', args: ['exec'],
+        stdoutLines: ['{"type":"thread.started"}', '{"type":"item.completed","item":{"type":"agent_message","text":"secret-token-1234567890"}}'],
+        stdoutTimesMs: [20, 40], firstStdoutMs: 20, durationMs: 50, exitCode: 0 }));
+      fs.writeFileSync(path.join(current, 'probe.json'), JSON.stringify({ provider: 'codex', args: ['--version'], exitCode: 0 }));
+      fs.writeFileSync(path.join(current, 'failure.json'), JSON.stringify({ provider: 'claude-code', exitCode: 1, stderrLines: [TOKEN] }));
+      fs.writeFileSync(path.join(current, 'invalid.json'), '{');
+      const output = execFileSync(process.execPath, [RECORDINGS_SCRIPT, 'measure', baseline, current], { encoding: 'utf8' });
+      expect(output).not.toContain(TOKEN);
+      expect(output).not.toContain('Start claude');
+      const report = JSON.parse(output);
+      expect(report.baseline.groups.map((g: { provider: string }) => g.provider)).toEqual(expect.arrayContaining(['codex', 'claude-code', 'antigravity']));
+      const codex = report.baseline.groups.find((g: { provider: string; turn: string }) => g.provider === 'codex' && g.turn === 'first');
+      expect(codex.first_output.p50_ms).toBe(20);
+      expect(codex.startup_initialize.p50_ms).toBe(20);
+      expect(codex.first_token.p50_ms).toBeGreaterThan(20);
+      const claude = report.baseline.groups.find((g: { provider: string }) => g.provider === 'claude-code');
+      expect(claude.first_answer.n).toBeGreaterThan(0);
+      expect(claude.first_token.n).toBe(0);
+      const agy = report.baseline.groups.find((g: { provider: string; turn: string }) => g.provider === 'antigravity' && g.turn === 'resumed');
+      expect(agy.first_token.p50_ms).toBeGreaterThan(agy.startup_initialize.p50_ms);
+      const legacy = report.v016.groups.find((g: { provider: string; status: string }) => g.provider === 'codex' && g.status === 'success');
+      expect(legacy).toMatchObject({ path: 'unknown', surface: 'unknown', turn: 'unknown', samples: 1,
+        first_output: { n: 1, p50_ms: 20 }, first_token: { n: 0, p50_ms: null }, first_answer: { n: 1, p50_ms: 40 }, total: { n: 1, p50_ms: 50 }, startup_initialize: { n: 0 } });
+      expect(report.v016.groups.map((g: { status: string }) => g.status)).toEqual(expect.arrayContaining(['probe', 'failed']));
+      expect(report.v016.invalid).toBe(1);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

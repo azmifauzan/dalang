@@ -217,3 +217,11 @@ node packages/core/scripts/recordings.mjs transcript ~/.dalang/recordings my-cas
 ```
 
 Replay does not yet drive session protocols (`codex app-server`, `agy acp`, Claude stream-json input), so a transcript of those runs replays only through the one-shot path.
+
+### Compare recorded latency offline
+
+Run `node packages/core/scripts/recordings.mjs measure <baseline-dir> <v0.16-dir>` on the supplied recording directories. The JSON report contains only grouped counts and timings; it does not print prompts, output, filenames, or stderr. It does not contact providers. Keep the source recordings private.
+
+Each group identifies provider, `path` (ask, quick, full), `surface` (room, web), first/resumed turn, and status. The recorder does not capture path or surface, so they are `unknown` unless the recording has those explicit fields. Turn type is inferred only from recorded session start/resume requests or resume arguments; otherwise it is unknown. Probes, failures, and unknown exit status are counted separately and excluded from timing aggregates. Invalid JSON files are counted separately.
+
+Timings are milliseconds from runner invocation, not from the user's action. Each metric reports its available sample count, median (upper middle for an even count), and maximum; null means unavailable. First output includes handshakes. First token requires a text delta or message chunk; first answer also includes completed messages where a provider does not stream. `startup_initialize` is the elapsed time to a successful response matching a recorded initialize request, not a general cold-start measurement; use only this traceable signal for D9 and do not interpret missing samples as zero. Compare matching groups and their coverage before drawing conclusions.
