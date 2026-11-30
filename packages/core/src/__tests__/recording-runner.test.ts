@@ -21,6 +21,59 @@ interface ConvertedTurn extends ReplayTurnEntry {
   entries?: ReplayScriptEntry[];
 }
 
+interface LatencyMetricSummary {
+  n: number;
+  p50_ms: number | null;
+  max_ms: number | null;
+}
+
+interface LatencyGroupSummary {
+  provider: string;
+  path: string;
+  surface: string;
+  turn: string;
+  status: string;
+  samples: number;
+  first_output: LatencyMetricSummary;
+  first_token: LatencyMetricSummary;
+  first_answer: LatencyMetricSummary;
+  total: LatencyMetricSummary;
+  startup_initialize: LatencyMetricSummary;
+  startup_ready: LatencyMetricSummary;
+  startup_signals: Record<string, number>;
+}
+
+interface RecordingSetSummary {
+  coverage: {
+    total_files: number;
+    valid: number;
+    invalid: number;
+    by_status: Record<string, number>;
+    missing_metadata: Record<string, number>;
+  };
+  groups: LatencyGroupSummary[];
+}
+
+interface LatencyComparisonEntry {
+  provider: string;
+  path: string;
+  surface: string;
+  turn: string;
+  coverage: 'matched' | 'baseline_only' | 'v016_only';
+  baseline_samples: number;
+  v016_samples: number;
+  delta_p50_ms: Record<string, number | null>;
+  delta_max_ms: Record<string, number | null>;
+}
+
+interface LatencyComparisonReport {
+  timing_origin: string;
+  d9_threshold_ms: number;
+  baseline: RecordingSetSummary;
+  v016: RecordingSetSummary;
+  comparison: LatencyComparisonEntry[];
+}
+
 interface RecordingsModule {
   isTurnRecording: (recording: CliRecording | Record<string, unknown>) => boolean;
   reassembleStdinWrites: (rawWrites: Array<{ atMs?: number; data: string }>) => Array<{ atMs?: number; data: string }>;
@@ -30,12 +83,20 @@ interface RecordingsModule {
     recordings: Array<CliRecording | Record<string, unknown>>,
     options?: { name?: string; description?: string; provider?: string | null },
   ) => ReplayTranscript & { turns: ConvertedTurn[] };
+  measureRecordings: (recordings: Array<CliRecording | Record<string, unknown> | null>) => LatencyGroupSummary[];
+  summarizeRecordingSet: (recordings: Array<CliRecording | Record<string, unknown> | null>) => RecordingSetSummary;
+  compareRecordings: (
+    baseline: Array<CliRecording | Record<string, unknown> | null>,
+    v016: Array<CliRecording | Record<string, unknown> | null>,
+  ) => LatencyComparisonReport;
 }
 
 const {
   buildTranscriptFromRecordings,
+  compareRecordings,
   convertRecordingToReplayEntries,
   isTurnRecording,
+  measureRecordings,
   reassembleStdinWrites,
   recordingToTranscriptTurn,
 } = (await import(pathToFileURL(RECORDINGS_SCRIPT).href)) as RecordingsModule;
@@ -746,55 +807,453 @@ describe('recordings.mjs linear replay converter', () => {
 });
 
 describe('offline latency comparison', () => {
-  it('reports only aggregate protocol timings and coverage for all providers and legacy recordings', () => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dalang-measure-'));
-    try {
-      const baseline = path.join(root, 'baseline');
-      const current = path.join(root, 'current');
-      fs.mkdirSync(baseline);
-      fs.mkdirSync(current);
-      const fixture = JSON.parse(fs.readFileSync(path.join(here, 'fixtures/replays/session-protocols.json'), 'utf8')) as {
-        turns: Array<{ match: { provider: string }; entries: Array<{ type: string; frame?: unknown }> }>;
-      };
-      for (const [i, turn] of fixture.turns.entries()) {
-        let time = 0;
-        const events = turn.entries.filter((e) => e.type !== 'exit').map((e) => ({
+  const tempDirs: string[] = [];
+  function makeTempDir(prefix: string): string {
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    tempDirs.push(d);
+    return d;
+  }
+
+  afterEach(() => {
+    for (const d of tempDirs.splice(0)) {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it('compares baseline and v0.16 across all three providers, legacy recordings, probes, failures, and redacts all private content', () => {
+    const root = makeTempDir('dalang-measure-');
+    const baseline = path.join(root, 'baseline');
+    const current = path.join(root, 'current');
+    fs.mkdirSync(baseline);
+    fs.mkdirSync(current);
+
+    const fixture = JSON.parse(
+      fs.readFileSync(path.join(here, 'fixtures/replays/session-protocols.json'), 'utf8'),
+    ) as {
+      turns: Array<{ id: string; match: { provider: string }; entries: Array<{ type: string; frame?: unknown }> }>;
+    };
+
+    const argsForFixtureTurn = (turnId: string, provider: string): string[] => {
+      if (provider === 'claude-code') {
+        return turnId.includes('resume')
+          ? ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--resume', 'claude-sess-1']
+          : ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json'];
+      }
+      if (provider === 'codex') return ['app-server'];
+      return ['acp', '--stdio'];
+    };
+
+    const writeFixtureTurn = (
+      dir: string,
+      fileName: string,
+      turn: { id: string; match: { provider: string }; entries: Array<{ type: string; frame?: unknown }> },
+      stepMs: number,
+      meta: { path?: string; surface?: string },
+    ) => {
+      let time = 0;
+      const events = turn.entries
+        .filter((e) => e.type !== 'exit')
+        .map((e) => ({
           direction: e.type === 'expect_outbound' ? 'stdin' : 'stdout',
-          atMs: time += 10,
+          atMs: (time += stepMs),
           data: JSON.stringify(e.frame) + (e.type === 'expect_outbound' ? '\n' : ''),
         }));
-        fs.writeFileSync(path.join(baseline, `${i}.json`), JSON.stringify({
-          provider: turn.match.provider, args: [], events, exitCode: 0, durationMs: time + 5,
-          path: 'ask', surface: 'room', promptHead: TOKEN,
-        }));
-      }
-      fs.writeFileSync(path.join(current, 'legacy.json'), JSON.stringify({ provider: 'codex', args: ['exec'],
-        stdoutLines: ['{"type":"thread.started"}', '{"type":"item.completed","item":{"type":"agent_message","text":"secret-token-1234567890"}}'],
-        stdoutTimesMs: [20, 40], firstStdoutMs: 20, durationMs: 50, exitCode: 0 }));
-      fs.writeFileSync(path.join(current, 'probe.json'), JSON.stringify({ provider: 'codex', args: ['--version'], exitCode: 0 }));
-      fs.writeFileSync(path.join(current, 'failure.json'), JSON.stringify({ provider: 'claude-code', exitCode: 1, stderrLines: [TOKEN] }));
-      fs.writeFileSync(path.join(current, 'invalid.json'), '{');
-      const output = execFileSync(process.execPath, [RECORDINGS_SCRIPT, 'measure', baseline, current], { encoding: 'utf8' });
-      expect(output).not.toContain(TOKEN);
-      expect(output).not.toContain('Start claude');
-      const report = JSON.parse(output);
-      expect(report.baseline.groups.map((g: { provider: string }) => g.provider)).toEqual(expect.arrayContaining(['codex', 'claude-code', 'antigravity']));
-      const codex = report.baseline.groups.find((g: { provider: string; turn: string }) => g.provider === 'codex' && g.turn === 'first');
-      expect(codex.first_output.p50_ms).toBe(20);
-      expect(codex.startup_initialize.p50_ms).toBe(20);
-      expect(codex.first_token.p50_ms).toBeGreaterThan(20);
-      const claude = report.baseline.groups.find((g: { provider: string }) => g.provider === 'claude-code');
-      expect(claude.first_answer.n).toBeGreaterThan(0);
-      expect(claude.first_token.n).toBe(0);
-      const agy = report.baseline.groups.find((g: { provider: string; turn: string }) => g.provider === 'antigravity' && g.turn === 'resumed');
-      expect(agy.first_token.p50_ms).toBeGreaterThan(agy.startup_initialize.p50_ms);
-      const legacy = report.v016.groups.find((g: { provider: string; status: string }) => g.provider === 'codex' && g.status === 'success');
-      expect(legacy).toMatchObject({ path: 'unknown', surface: 'unknown', turn: 'unknown', samples: 1,
-        first_output: { n: 1, p50_ms: 20 }, first_token: { n: 0, p50_ms: null }, first_answer: { n: 1, p50_ms: 40 }, total: { n: 1, p50_ms: 50 }, startup_initialize: { n: 0 } });
-      expect(report.v016.groups.map((g: { status: string }) => g.status)).toEqual(expect.arrayContaining(['probe', 'failed']));
-      expect(report.v016.invalid).toBe(1);
-    } finally {
-      fs.rmSync(root, { recursive: true, force: true });
+      fs.writeFileSync(
+        path.join(dir, fileName),
+        JSON.stringify({
+          provider: turn.match.provider,
+          args: argsForFixtureTurn(turn.id, turn.match.provider),
+          events,
+          exitCode: 0,
+          durationMs: time + stepMs,
+          ...meta,
+          promptHead: TOKEN,
+          stderrLines: [`stderr-${TOKEN}`],
+        }),
+      );
+    };
+
+    // Baseline: all 6 turns from session-protocols.json (all 3 providers, first + resumed) at 20ms/step.
+    for (const [i, turn] of fixture.turns.entries()) {
+      writeFixtureTurn(baseline, `${i}-${turn.id}-${TOKEN}.json`, turn, 20, { path: 'ask', surface: 'room' });
     }
+
+    // v0.16: matching Codex first + Antigravity resumed turns at faster 10ms/step, plus legacy, probes, failures, invalid.
+    const codexNew = fixture.turns.find((t) => t.id === 'codex-new-turn')!;
+    const agyResume = fixture.turns.find((t) => t.id === 'antigravity-resume-turn')!;
+    writeFixtureTurn(current, '00-codex-fast.json', codexNew, 10, { path: 'ask', surface: 'room' });
+    writeFixtureTurn(current, '01-agy-fast.json', agyResume, 10, { path: 'ask', surface: 'room' });
+
+    // Legacy recordings across all 3 providers (no `events` array, no path/surface metadata).
+    fs.writeFileSync(
+      path.join(current, '02-legacy-codex-unknown-turn.json'),
+      JSON.stringify({
+        provider: 'codex',
+        args: [],
+        stdoutLines: [
+          '{"type":"thread.started","thread_id":"t-leg-1"}',
+          `{"type":"item.completed","item":{"type":"agent_message","text":"${TOKEN}"}}`,
+        ],
+        stdoutTimesMs: [20, 40],
+        firstStdoutMs: 20,
+        durationMs: 50,
+        exitCode: 0,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(current, '03-legacy-agy-resumed.json'),
+      JSON.stringify({
+        provider: 'antigravity',
+        args: ['--output-format', 'stream-json', '--conversation', 'c-9', `-p=${TOKEN}`],
+        stdoutLines: [
+          '{"type":"thinking","text":"thinking first"}',
+          `{"type":"message","role":"assistant","text":"answer ${TOKEN}"}`,
+          `{"response":"answer ${TOKEN}"}`,
+        ],
+        stdoutTimesMs: [15, 35, 45],
+        firstStdoutMs: 15,
+        durationMs: 55,
+        exitCode: 0,
+        path: 'quick',
+        surface: 'web',
+      }),
+    );
+    fs.writeFileSync(
+      path.join(current, '04-legacy-claude-oneshot.json'),
+      JSON.stringify({
+        provider: 'claude-code',
+        args: ['-p', TOKEN, '--output-format', 'stream-json'],
+        stdoutLines: [
+          '{"type":"system","subtype":"init","session_id":"cl-leg-1"}',
+          `{"type":"result","subtype":"success","session_id":"cl-leg-1","result":"${TOKEN}"}`,
+        ],
+        stdoutTimesMs: [18, 60],
+        firstStdoutMs: 18,
+        durationMs: 70,
+        exitCode: 0,
+        path: 'full',
+        surface: 'room',
+      }),
+    );
+
+    // Probes, failures, unknown status, and invalid JSON (including secret values in unallowed fields).
+    fs.writeFileSync(
+      path.join(current, '05-probe.json'),
+      JSON.stringify({ provider: 'codex', args: ['--version'], exitCode: 0, durationMs: 12 }),
+    );
+    fs.writeFileSync(
+      path.join(current, '06-failure-exit.json'),
+      JSON.stringify({ provider: 'claude-code', args: ['-p', 'hi'], exitCode: 1, stderrLines: [TOKEN] }),
+    );
+    fs.writeFileSync(
+      path.join(current, '07-failure-protocol.json'),
+      JSON.stringify({
+        provider: 'antigravity',
+        args: ['acp', '--stdio'],
+        events: [
+          { direction: 'stdin', atMs: 5, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { direction: 'stdout', atMs: 15, data: '{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"secret"}}' },
+        ],
+        exitCode: 0,
+        durationMs: 25,
+      }),
+    );
+    fs.writeFileSync(
+      path.join(current, '08-unknown-fields.json'),
+      JSON.stringify({ provider: TOKEN, path: TOKEN, surface: TOKEN, turn: TOKEN }),
+    );
+    fs.writeFileSync(path.join(current, '09-invalid.json'), '{');
+    fs.writeFileSync(path.join(current, '10-array.json'), '["not-a-recording"]');
+
+    const output = execFileSync(process.execPath, [RECORDINGS_SCRIPT, 'measure', baseline, current], {
+      encoding: 'utf8',
+    });
+
+    // Privacy check: no prompt, raw output, filename, stderr, or secret anywhere in the report.
+    expect(output).not.toContain(TOKEN);
+    expect(output).not.toContain('Start claude');
+    expect(output).not.toContain('Codex new turn complete');
+    expect(output).not.toContain('Antigravity resumed turn complete');
+    expect(output).not.toContain('00-codex-fast.json');
+    expect(output).not.toContain('thinking first');
+
+    const report = JSON.parse(output) as LatencyComparisonReport;
+    expect(report.timing_origin).toBe('runner_invocation');
+    expect(report.d9_threshold_ms).toBe(1500);
+
+    // Baseline covers all 3 providers with both first and resumed turns.
+    expect(report.baseline.coverage).toEqual({
+      total_files: 6,
+      valid: 6,
+      invalid: 0,
+      by_status: { success: 6, probe: 0, failed: 0, unknown: 0 },
+      missing_metadata: { provider: 0, path: 0, surface: 0, turn: 0 },
+    });
+    expect(report.baseline.groups.map((g) => `${g.provider}:${g.turn}`)).toEqual([
+      'antigravity:first',
+      'antigravity:resumed',
+      'claude-code:first',
+      'claude-code:resumed',
+      'codex:first',
+      'codex:resumed',
+    ]);
+
+    // Codex new turn distinguishes handshake (`initialize` @ 40ms, `thread/start` @ 100ms) from first token (`item/agentMessage/delta` @ 200ms).
+    const codexBase = report.baseline.groups.find((g) => g.provider === 'codex' && g.turn === 'first')!;
+    expect(codexBase.first_output).toEqual({ n: 1, p50_ms: 40, max_ms: 40 });
+    expect(codexBase.startup_initialize).toEqual({ n: 1, p50_ms: 40, max_ms: 40 });
+    expect(codexBase.startup_ready).toEqual({ n: 1, p50_ms: 100, max_ms: 100 });
+    expect(codexBase.startup_signals).toEqual({ initialize_response: 1, session_response: 1 });
+    expect(codexBase.first_token.p50_ms).toBeGreaterThan(codexBase.startup_ready.p50_ms!);
+    expect(codexBase.first_answer.p50_ms).toBe(codexBase.first_token.p50_ms);
+
+    // Claude non-streaming session fixture: handshake (`system/init`) is distinguished from completed answer; no token delta and no RPC initialize.
+    const claudeBase = report.baseline.groups.find((g) => g.provider === 'claude-code' && g.turn === 'first')!;
+    expect(claudeBase.first_output).toEqual({ n: 1, p50_ms: 40, max_ms: 40 });
+    expect(claudeBase.startup_initialize).toEqual({ n: 0, p50_ms: null, max_ms: null });
+    expect(claudeBase.startup_ready).toEqual({ n: 1, p50_ms: 40, max_ms: 40 });
+    expect(claudeBase.startup_signals).toEqual({ system_init: 1 });
+    expect(claudeBase.first_token).toEqual({ n: 0, p50_ms: null, max_ms: null });
+    expect(claudeBase.first_answer.p50_ms).toBeGreaterThan(claudeBase.first_output.p50_ms!);
+
+    // Antigravity resumed turn: initialize @ 40ms, session/resume @ 80ms, first token after session/prompt @ 120ms.
+    const agyBase = report.baseline.groups.find((g) => g.provider === 'antigravity' && g.turn === 'resumed')!;
+    expect(agyBase.startup_initialize.p50_ms).toBe(40);
+    expect(agyBase.startup_ready.p50_ms).toBe(80);
+    expect(agyBase.first_token.p50_ms).toBe(120);
+
+    // v0.16 coverage counts probes, failures, unknown status, and invalid JSON files separately.
+    expect(report.v016.coverage).toEqual({
+      total_files: 11,
+      valid: 9,
+      invalid: 2,
+      by_status: { success: 5, probe: 1, failed: 2, unknown: 1 },
+      missing_metadata: { provider: 1, path: 4, surface: 4, turn: 3 },
+    });
+
+    // Legacy recordings across all 3 providers preserve honest unknown metadata and extract accurate timings.
+    const legacyCodex = report.v016.groups.find(
+      (g) => g.provider === 'codex' && g.turn === 'unknown' && g.status === 'success',
+    )!;
+    expect(legacyCodex).toMatchObject({
+      path: 'unknown',
+      surface: 'unknown',
+      turn: 'unknown',
+      status: 'success',
+      samples: 1,
+      first_output: { n: 1, p50_ms: 20, max_ms: 20 },
+      first_token: { n: 0, p50_ms: null, max_ms: null },
+      first_answer: { n: 1, p50_ms: 40, max_ms: 40 },
+      total: { n: 1, p50_ms: 50, max_ms: 50 },
+      startup_initialize: { n: 0, p50_ms: null, max_ms: null },
+      startup_ready: { n: 1, p50_ms: 20, max_ms: 20 },
+      startup_signals: { thread_started: 1 },
+    });
+
+    const legacyAgy = report.v016.groups.find((g) => g.provider === 'antigravity' && g.path === 'quick')!;
+    expect(legacyAgy).toMatchObject({
+      surface: 'web',
+      turn: 'resumed',
+      status: 'success',
+      samples: 1,
+      first_output: { n: 1, p50_ms: 15, max_ms: 15 },
+      first_token: { n: 1, p50_ms: 35, max_ms: 35 },
+      first_answer: { n: 1, p50_ms: 35, max_ms: 35 },
+      total: { n: 1, p50_ms: 55, max_ms: 55 },
+      startup_initialize: { n: 0, p50_ms: null, max_ms: null },
+      startup_ready: { n: 0, p50_ms: null, max_ms: null },
+      startup_signals: {},
+    });
+
+    const legacyClaude = report.v016.groups.find((g) => g.provider === 'claude-code' && g.path === 'full')!;
+    expect(legacyClaude).toMatchObject({
+      surface: 'room',
+      turn: 'first',
+      status: 'success',
+      samples: 1,
+      first_output: { n: 1, p50_ms: 18, max_ms: 18 },
+      first_token: { n: 0, p50_ms: null, max_ms: null },
+      first_answer: { n: 1, p50_ms: 60, max_ms: 60 },
+      total: { n: 1, p50_ms: 70, max_ms: 70 },
+      startup_ready: { n: 1, p50_ms: 18, max_ms: 18 },
+      startup_signals: { system_init: 1 },
+    });
+
+    // Probes, failures, and unknown groups carry zero timing samples.
+    for (const nonSuccess of report.v016.groups.filter((g) => g.status !== 'success')) {
+      expect(nonSuccess.first_output).toEqual({ n: 0, p50_ms: null, max_ms: null });
+      expect(nonSuccess.first_token).toEqual({ n: 0, p50_ms: null, max_ms: null });
+      expect(nonSuccess.total).toEqual({ n: 0, p50_ms: null, max_ms: null });
+      expect(nonSuccess.startup_initialize).toEqual({ n: 0, p50_ms: null, max_ms: null });
+    }
+
+    // Offline comparison computes negative deltas for faster matched groups and labels unmatched coverage.
+    const matchedCodex = report.comparison.find(
+      (c) => c.provider === 'codex' && c.path === 'ask' && c.surface === 'room' && c.turn === 'first',
+    )!;
+    expect(matchedCodex.coverage).toBe('matched');
+    expect(matchedCodex.baseline_samples).toBe(1);
+    expect(matchedCodex.v016_samples).toBe(1);
+    expect(matchedCodex.delta_p50_ms.first_output).toBe(-20);
+    expect(matchedCodex.delta_p50_ms.startup_initialize).toBe(-20);
+    expect(matchedCodex.delta_p50_ms.startup_ready).toBe(-50);
+    expect(matchedCodex.delta_p50_ms.first_token).toBe(-100);
+    expect(matchedCodex.delta_p50_ms.total).toBe(-130);
+
+    const baselineOnlyClaude = report.comparison.find(
+      (c) => c.provider === 'claude-code' && c.path === 'ask' && c.turn === 'first',
+    )!;
+    expect(baselineOnlyClaude.coverage).toBe('baseline_only');
+    expect(baselineOnlyClaude.delta_p50_ms.total).toBeNull();
+
+    const v016OnlyLegacy = report.comparison.find((c) => c.provider === 'antigravity' && c.path === 'quick')!;
+    expect(v016OnlyLegacy.coverage).toBe('v016_only');
+    expect(v016OnlyLegacy.delta_p50_ms.total).toBeNull();
+  });
+
+  it('distinguishes handshakes, thinking deltas, ACP session/load replay history, same-ms initialize, and missing timestamps', () => {
+    const groups = measureRecordings([
+      // 1. Antigravity ACP session/load replays a historical agent_message_chunk BEFORE session/prompt.
+      {
+        provider: 'antigravity',
+        args: ['acp', '--stdio'],
+        path: 'Ask',
+        surface: 'Room',
+        events: [
+          { direction: 'stdin', atMs: 10, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          // Same-ms initialize response must still be recognized via event order.
+          { direction: 'stdout', atMs: 10, data: '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' },
+          { direction: 'stdin', atMs: 12, data: '{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1"}}\n' },
+          {
+            direction: 'stdout',
+            atMs: 25,
+            data: '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"old history"}}}}',
+          },
+          { direction: 'stdout', atMs: 30, data: '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}' },
+          { direction: 'stdin', atMs: 35, data: '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"now"}]}}\n' },
+          {
+            direction: 'stdout',
+            atMs: 50,
+            data: '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"tool_call","title":"Read"}}}',
+          },
+          {
+            direction: 'stdout',
+            atMs: 95,
+            data: '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"fresh token"}}}}',
+          },
+          { direction: 'stdout', atMs: 110, data: '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}' },
+        ],
+        exitCode: 0,
+        durationMs: 120,
+      },
+      // 2. Claude streaming turn with system/init + thinking_delta + text_delta.
+      {
+        provider: 'claude-code',
+        args: ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--include-partial-messages'],
+        path: 'ask',
+        surface: 'web',
+        events: [
+          { direction: 'stdin', atMs: 2, data: '{"type":"user","message":{"role":"user","content":"hi"}}\n' },
+          { direction: 'stdout', atMs: 40, data: '{"type":"system","subtype":"init","session_id":"c1"}' },
+          {
+            direction: 'stdout',
+            atMs: 60,
+            data: '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"hmm"}}}',
+          },
+          {
+            direction: 'stdout',
+            atMs: 130,
+            data: '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"Hello"}}}',
+          },
+          { direction: 'stdout', atMs: 180, data: '{"type":"result","subtype":"success","result":"Hello"}' },
+        ],
+        exitCode: 0,
+        durationMs: 190,
+      },
+      // 3. Codex handshake-only turn (no answer text) and missing durationMs: first_token/first_answer/total stay null.
+      {
+        provider: 'codex',
+        args: ['app-server'],
+        events: [
+          { direction: 'stdin', atMs: 5, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { direction: 'stdout', atMs: 15, data: '{"jsonrpc":"2.0","id":1,"result":{}}' },
+          { direction: 'stdin', atMs: 16, data: '{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}\n' },
+          { direction: 'stdout', atMs: 26, data: '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"t1"}}}' },
+          { direction: 'stdout', atMs: 36, data: '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}' },
+        ],
+        exitCode: 0,
+      },
+      // 4. Protocol failure despite exitCode 0: ACP stopReason !== 'end_turn'.
+      {
+        provider: 'antigravity',
+        args: ['acp', '--stdio'],
+        events: [
+          { direction: 'stdin', atMs: 5, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { direction: 'stdout', atMs: 15, data: '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}' },
+          { direction: 'stdout', atMs: 40, data: '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"cancelled"}}' },
+        ],
+        exitCode: 0,
+        durationMs: 45,
+      },
+    ]);
+
+    const agyLoad = groups.find((g) => g.provider === 'antigravity' && g.status === 'success')!;
+    expect(agyLoad).toMatchObject({
+      path: 'ask',
+      surface: 'room',
+      turn: 'resumed',
+      first_output: { n: 1, p50_ms: 10 },
+      startup_initialize: { n: 1, p50_ms: 10 },
+      startup_ready: { n: 1, p50_ms: 30 },
+      first_token: { n: 1, p50_ms: 95 },
+      first_answer: { n: 1, p50_ms: 95 },
+      total: { n: 1, p50_ms: 120 },
+    });
+
+    const claudeStream = groups.find((g) => g.provider === 'claude-code')!;
+    expect(claudeStream).toMatchObject({
+      path: 'ask',
+      surface: 'web',
+      turn: 'first',
+      first_output: { n: 1, p50_ms: 40 },
+      startup_initialize: { n: 0, p50_ms: null },
+      startup_ready: { n: 1, p50_ms: 40 },
+      startup_signals: { system_init: 1 },
+      first_token: { n: 1, p50_ms: 130 },
+      first_answer: { n: 1, p50_ms: 130 },
+      total: { n: 1, p50_ms: 190 },
+    });
+
+    const codexHandshakeOnly = groups.find((g) => g.provider === 'codex')!;
+    expect(codexHandshakeOnly).toMatchObject({
+      turn: 'first',
+      status: 'success',
+      first_output: { n: 1, p50_ms: 15 },
+      startup_initialize: { n: 1, p50_ms: 15 },
+      startup_ready: { n: 1, p50_ms: 26 },
+      first_token: { n: 0, p50_ms: null, max_ms: null },
+      first_answer: { n: 0, p50_ms: null, max_ms: null },
+      total: { n: 0, p50_ms: null, max_ms: null },
+    });
+
+    const agyCancelled = groups.find((g) => g.provider === 'antigravity' && g.status === 'failed')!;
+    expect(agyCancelled.samples).toBe(1);
+    expect(agyCancelled.startup_initialize).toEqual({ n: 0, p50_ms: null, max_ms: null });
+  });
+
+  it('handles empty directories and rejects missing or non-directory measure arguments cleanly', () => {
+    const emptyReport = compareRecordings([], []);
+    expect(emptyReport.baseline.coverage.total_files).toBe(0);
+    expect(emptyReport.v016.coverage.total_files).toBe(0);
+    expect(emptyReport.comparison).toEqual([]);
+
+    const root = makeTempDir('dalang-measure-cli-');
+    const aDir = path.join(root, 'a');
+    fs.mkdirSync(aDir);
+    const missingRes = spawnSync(process.execPath, [RECORDINGS_SCRIPT, 'measure', aDir, path.join(root, 'missing')], {
+      encoding: 'utf8',
+    });
+    expect(missingRes.status).toBe(2);
+    expect(missingRes.stderr).toMatch(/usage: recordings\.mjs measure/i);
   });
 });

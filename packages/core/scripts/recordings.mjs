@@ -2,6 +2,7 @@
 // Reads CLI recordings saved with DALANG_RECORD_DIR.
 //   node packages/core/scripts/recordings.mjs summary <dir>
 //   node packages/core/scripts/recordings.mjs transcript <dir> <name> [--provider codex] > transcript.json
+//   node packages/core/scripts/recordings.mjs measure <baseline-dir> <v0.16-dir>
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -39,11 +40,14 @@ function collectRawStdinText(recording) {
       .map((event) => event.data)
       .join('');
   }
-  if (Array.isArray(recording?.stdinWrites)) {
+  if (Array.isArray(recording?.stdinWrites) && recording.stdinWrites.length > 0) {
     return recording.stdinWrites
       .filter((write) => write && typeof write.data === 'string')
       .map((write) => write.data)
       .join('');
+  }
+  if (typeof recording?.stdinData === 'string') {
+    return recording.stdinData;
   }
   return '';
 }
@@ -525,86 +529,553 @@ export function buildTranscriptFromRecordings(recordings, options = {}) {
   };
 }
 
-// All timings are elapsed from runner invocation, not from the user action.
-export function measureRecordings(recordings) {
-  const groups = new Map();
-  const value = (v, allowed) => allowed.includes(v) ? v : 'unknown';
-  const metric = (values) => {
-    const sorted = values.filter(isFiniteNonNegativeNumber).sort((a, b) => a - b);
-    return { n: sorted.length, p50_ms: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null,
-      max_ms: sorted.length ? sorted[sorted.length - 1] : null };
+const KNOWN_PROVIDERS = ['claude-code', 'codex', 'antigravity'];
+const KNOWN_PATHS = ['ask', 'quick', 'full'];
+const KNOWN_SURFACES = ['room', 'web'];
+const KNOWN_TURNS = ['first', 'resumed'];
+const D9_COLD_START_THRESHOLD_MS = 1500;
+const SESSION_START_METHODS = new Set(['thread/start', 'session/new']);
+const SESSION_RESUME_METHODS = new Set(['thread/resume', 'session/resume', 'session/load']);
+
+function normalizeAllowed(value, allowed) {
+  if (typeof value !== 'string') return 'unknown';
+  const lower = value.trim().toLowerCase();
+  return allowed.includes(lower) ? lower : 'unknown';
+}
+
+function isPlainRecord(value) {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function extractMeasurementStreams(recording) {
+  if (Array.isArray(recording.events)) {
+    const stdinFrames = [];
+    const outputs = [];
+    let buffer = '';
+    let lastStdinAtMs;
+    let lastStdinOrder = null;
+
+    for (let i = 0; i < recording.events.length; i++) {
+      const event = recording.events[i];
+      if (!event || typeof event !== 'object') continue;
+      const atMs = isFiniteNonNegativeNumber(event.atMs) ? event.atMs : undefined;
+      if (event.direction === 'stdin' && typeof event.data === 'string') {
+        lastStdinAtMs = atMs;
+        lastStdinOrder = i;
+        buffer += event.data;
+        const parts = buffer.split(/\r?\n/);
+        buffer = parts.pop() ?? '';
+        for (const part of parts) {
+          if (part.trim().length > 0) {
+            stdinFrames.push({ data: part, frame: parseFrame(part), atMs, order: i });
+          }
+        }
+      } else if (event.direction === 'stdin_end') {
+        const trailing = buffer.trim();
+        buffer = '';
+        if (trailing.length > 0) {
+          stdinFrames.push({ data: trailing, frame: parseFrame(trailing), atMs, order: i });
+        }
+      } else if (event.direction === 'stdout' && typeof event.data === 'string') {
+        outputs.push({ data: event.data, frame: parseFrame(event.data), atMs, order: i });
+      }
+    }
+
+    const trailing = buffer.trim();
+    if (trailing.length > 0) {
+      stdinFrames.push({
+        data: trailing,
+        frame: parseFrame(trailing),
+        atMs: lastStdinAtMs,
+        order: lastStdinOrder,
+      });
+    }
+
+    return { stdinFrames, outputs };
+  }
+
+  const rawWrites =
+    Array.isArray(recording.stdinWrites) && recording.stdinWrites.length > 0
+      ? recording.stdinWrites
+      : typeof recording.stdinData === 'string' && recording.stdinData.trim().length > 0
+        ? [{ data: recording.stdinData }]
+        : [];
+  const stdinFrames = reassembleStdinWrites(rawWrites).map((w) => ({
+    data: w.data,
+    frame: parseFrame(w.data),
+    atMs: isFiniteNonNegativeNumber(w.atMs) ? w.atMs : undefined,
+    order: null,
+  }));
+  const stdoutLines = Array.isArray(recording.stdoutLines) ? recording.stdoutLines : [];
+  const stdoutTimesMs = Array.isArray(recording.stdoutTimesMs) ? recording.stdoutTimesMs : [];
+  const outputs = stdoutLines
+    .map((data, i) =>
+      typeof data === 'string'
+        ? {
+            data,
+            frame: parseFrame(data),
+            atMs: isFiniteNonNegativeNumber(stdoutTimesMs[i]) ? stdoutTimesMs[i] : undefined,
+            order: null,
+          }
+        : null,
+    )
+    .filter(Boolean);
+
+  return { stdinFrames, outputs };
+}
+
+function isOutputAtOrAfterRequest(output, req) {
+  if (!req) return true;
+  if (output.order !== null && req.order !== null) {
+    return output.order > req.order;
+  }
+  if (output.atMs !== undefined && req.atMs !== undefined) {
+    return output.atMs >= req.atMs;
+  }
+  return true;
+}
+
+function classifyTurn(recording, provider, stdinFrames) {
+  const explicit = normalizeAllowed(recording.turn, KNOWN_TURNS);
+  if (explicit !== 'unknown') return explicit;
+
+  const methods = stdinFrames
+    .map((w) => (isPlainRecord(w.frame) && typeof w.frame.method === 'string' ? w.frame.method : null))
+    .filter(Boolean);
+  if (methods.some((m) => SESSION_RESUME_METHODS.has(m))) return 'resumed';
+  if (methods.some((m) => SESSION_START_METHODS.has(m))) return 'first';
+
+  const args = Array.isArray(recording.args) ? recording.args.filter((a) => typeof a === 'string') : [];
+  if (args.length === 0) return 'unknown';
+
+  if (provider === 'claude-code') {
+    if (args.some((a) => a === '--resume' || a.startsWith('--resume='))) return 'resumed';
+    if (args.includes('-p') || args.includes('--output-format') || args.includes('--input-format')) return 'first';
+  } else if (provider === 'codex') {
+    if (args[0] === 'exec' && args[1] === 'resume') return 'resumed';
+    if (args[0] === 'exec') return 'first';
+  } else if (provider === 'antigravity') {
+    if (args.some((a) => a === '--conversation' || a.startsWith('--conversation='))) return 'resumed';
+    if (args[0] !== 'acp' && (args.includes('--output-format') || args.some((a) => a.startsWith('-p=')))) {
+      return 'first';
+    }
+  }
+
+  return 'unknown';
+}
+
+function isProtocolFailureFrame(frame) {
+  if (!isPlainRecord(frame)) return false;
+  if (
+    frame.type === 'result' &&
+    (frame.is_error === true || (typeof frame.subtype === 'string' && frame.subtype.startsWith('error')))
+  ) {
+    return true;
+  }
+  if (frame.type === 'turn.failed') return true;
+  if (
+    frame.method === 'turn/completed' &&
+    isPlainRecord(frame.params?.turn) &&
+    typeof frame.params.turn.status === 'string' &&
+    frame.params.turn.status !== 'completed'
+  ) {
+    return true;
+  }
+  if ((frame.jsonrpc === '2.0' || frame.id !== undefined) && frame.error !== undefined && frame.error !== null) {
+    return true;
+  }
+  if (
+    isPlainRecord(frame.result) &&
+    typeof frame.result.stopReason === 'string' &&
+    frame.result.stopReason !== 'end_turn'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isTokenDeltaFrame(provider, frame) {
+  if (!isPlainRecord(frame)) return false;
+  if (provider === 'claude-code') {
+    return (
+      frame.type === 'stream_event' &&
+      frame.event?.type === 'content_block_delta' &&
+      frame.event?.delta?.type === 'text_delta' &&
+      typeof frame.event.delta.text === 'string' &&
+      frame.event.delta.text.length > 0
+    );
+  }
+  if (provider === 'codex') {
+    return (
+      frame.method === 'item/agentMessage/delta' &&
+      typeof frame.params?.delta === 'string' &&
+      frame.params.delta.length > 0
+    );
+  }
+  if (provider === 'antigravity') {
+    if (
+      frame.method === 'session/update' &&
+      frame.params?.update?.sessionUpdate === 'agent_message_chunk' &&
+      typeof frame.params.update.content?.text === 'string' &&
+      frame.params.update.content.text.length > 0
+    ) {
+      return true;
+    }
+    return (
+      frame.method === undefined &&
+      frame.jsonrpc === undefined &&
+      typeof frame.text === 'string' &&
+      frame.text.length > 0 &&
+      frame.type !== 'thinking' &&
+      frame.role !== 'user'
+    );
+  }
+  return false;
+}
+
+function isCompletedAnswerFrame(provider, frame) {
+  if (!isPlainRecord(frame)) return false;
+  if (provider === 'claude-code') {
+    if (
+      frame.type === 'assistant' &&
+      Array.isArray(frame.message?.content) &&
+      frame.message.content.some((c) => isPlainRecord(c) && c.type === 'text' && typeof c.text === 'string' && c.text.length > 0)
+    ) {
+      return true;
+    }
+    return (
+      frame.type === 'result' &&
+      frame.subtype === 'success' &&
+      frame.is_error !== true &&
+      typeof frame.result === 'string' &&
+      frame.result.length > 0
+    );
+  }
+  if (provider === 'codex') {
+    if (
+      frame.type === 'item.completed' &&
+      frame.item?.type === 'agent_message' &&
+      typeof frame.item.text === 'string' &&
+      frame.item.text.length > 0
+    ) {
+      return true;
+    }
+    return (
+      frame.method === 'item/completed' &&
+      frame.params?.item?.type === 'agentMessage' &&
+      typeof frame.params.item.text === 'string' &&
+      frame.params.item.text.length > 0
+    );
+  }
+  if (provider === 'antigravity') {
+    if (frame.method !== undefined || frame.jsonrpc !== undefined) return false;
+    if (typeof frame.response === 'string' && frame.response.length > 0) return true;
+    return isPlainRecord(frame.result) && typeof frame.result.response === 'string' && frame.result.response.length > 0;
+  }
+  return false;
+}
+
+function findMatchingRpcResponse(outputs, request) {
+  if (!request || !isPlainRecord(request.frame) || request.frame.id === undefined) return null;
+  return (
+    outputs.find(
+      (output) =>
+        isOutputAtOrAfterRequest(output, request) &&
+        isPlainRecord(output.frame) &&
+        output.frame.id === request.frame.id &&
+        output.frame.result !== undefined &&
+        (output.frame.error === undefined || output.frame.error === null),
+    ) ?? null
+  );
+}
+
+function summarizeMetric(values) {
+  const sorted = values.filter(isFiniteNonNegativeNumber).sort((a, b) => a - b);
+  return {
+    n: sorted.length,
+    p50_ms: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null,
+    max_ms: sorted.length ? sorted[sorted.length - 1] : null,
   };
-  for (const r of recordings) {
-    if (!r || typeof r !== 'object' || Array.isArray(r)) continue;
-    const provider = value(r.provider, ['claude-code', 'codex', 'antigravity']);
+}
+
+function compareGroupKeys(a, b) {
+  for (const field of ['provider', 'path', 'surface', 'turn', 'status']) {
+    if (a[field] !== b[field]) return a[field] < b[field] ? -1 : 1;
+  }
+  return 0;
+}
+
+// All timings are elapsed from runner invocation, not from the user action.
+export function summarizeRecordingSet(recordings) {
+  const items = Array.isArray(recordings) ? recordings : [];
+  const groups = new Map();
+  const byStatus = { success: 0, probe: 0, failed: 0, unknown: 0 };
+  const missingMetadata = { provider: 0, path: 0, surface: 0, turn: 0 };
+  let valid = 0;
+  let invalid = 0;
+
+  for (const r of items) {
+    if (!isPlainRecord(r)) {
+      invalid += 1;
+      continue;
+    }
+    valid += 1;
+
+    const provider = normalizeAllowed(r.provider, KNOWN_PROVIDERS);
+    const recPath = normalizeAllowed(r.path, KNOWN_PATHS);
+    const surface = normalizeAllowed(r.surface, KNOWN_SURFACES);
+    const { stdinFrames, outputs } = extractMeasurementStreams(r);
     const probe = !isTurnRecording(r);
-    const lines = Array.isArray(r.events) ? r.events.filter((e) => e?.direction === 'stdout').map((e) => e.data) : r.stdoutLines;
-    const protocolFailed = Array.isArray(lines) && lines.some((line) => {
-      if (typeof line !== 'string') return false;
-      const f = parseFrame(line);
-      return f && typeof f === 'object' && ((f.type === 'result' && (f.is_error === true || (typeof f.subtype === 'string' && f.subtype.startsWith('error')))) || (f.method === 'turn/completed' && f.params?.turn?.status === 'failed') || f.type === 'turn.failed');
-    });
-    const status = probe ? 'probe' : protocolFailed || r.timedOut || r.idleTimedOut || r.aborted || (typeof r.exitCode === 'number' && r.exitCode !== 0)
-      ? 'failed' : r.exitCode === 0 ? 'success' : 'unknown';
-    const writes = Array.isArray(r.events) ? r.events.filter((e) => e?.direction === 'stdin') : r.stdinWrites;
-    const frames = reassembleStdinWrites(writes).map((w) => ({ ...w, frame: parseFrame(w.data) }));
-    const methods = frames.map((w) => w.frame?.method);
-    const args = Array.isArray(r.args) ? r.args : [];
-    const turn = methods.some((m) => ['thread/resume', 'session/resume', 'session/load'].includes(m)) || args.includes('--resume') || args.includes('resume')
-      ? 'resumed' : methods.some((m) => ['thread/start', 'session/new'].includes(m)) ? 'first' : 'unknown';
-    const key = { provider, path: value(r.path, ['ask', 'quick', 'full']), surface: value(r.surface, ['room', 'web']), turn, status };
+    const protocolFailed = outputs.some((output) => isProtocolFailureFrame(output.frame));
+    const status = probe
+      ? 'probe'
+      : protocolFailed ||
+          r.timedOut === true ||
+          r.idleTimedOut === true ||
+          r.aborted === true ||
+          (typeof r.exitCode === 'number' && r.exitCode !== 0)
+        ? 'failed'
+        : r.exitCode === 0
+          ? 'success'
+          : 'unknown';
+    const turn = probe ? 'unknown' : classifyTurn(r, provider, stdinFrames);
+
+    byStatus[status] += 1;
+    if (provider === 'unknown') missingMetadata.provider += 1;
+    if (!probe) {
+      if (recPath === 'unknown') missingMetadata.path += 1;
+      if (surface === 'unknown') missingMetadata.surface += 1;
+      if (turn === 'unknown') missingMetadata.turn += 1;
+    }
+
+    const key = { provider, path: recPath, surface, turn, status };
     const id = JSON.stringify(key);
-    if (!groups.has(id)) groups.set(id, { ...key, samples: 0, first_output: [], first_token: [], first_answer: [], startup_initialize: [], total_values: [] });
+    if (!groups.has(id)) {
+      groups.set(id, {
+        ...key,
+        samples: 0,
+        first_output: [],
+        first_token: [],
+        first_answer: [],
+        startup_initialize: [],
+        startup_ready: [],
+        startup_signals: {},
+        total_values: [],
+      });
+    }
     const group = groups.get(id);
-    group.samples++;
+    group.samples += 1;
     if (status !== 'success') continue;
-    const outputs = Array.isArray(r.events) ? r.events.filter((e) => e?.direction === 'stdout').map((e) => ({ data: e.data, atMs: e.atMs }))
-      : (Array.isArray(r.stdoutLines) ? r.stdoutLines.map((data, i) => ({ data, atMs: r.stdoutTimesMs?.[i] })) : []);
-    const first = isFiniteNonNegativeNumber(r.firstStdoutMs) ? r.firstStdoutMs : outputs[0]?.atMs;
-    group.first_output.push(first);
+
+    const firstOutputMs = isFiniteNonNegativeNumber(r.firstStdoutMs) ? r.firstStdoutMs : outputs[0]?.atMs;
+    group.first_output.push(firstOutputMs);
+
+    const promptSubmitMethod =
+      provider === 'antigravity' ? 'session/prompt' : provider === 'codex' ? 'turn/start' : null;
+    const promptSubmitRequest = promptSubmitMethod
+      ? (stdinFrames.find((w) => isPlainRecord(w.frame) && w.frame.method === promptSubmitMethod) ?? null)
+      : null;
+
     let answerFound = false;
     let tokenFound = false;
     for (const output of outputs) {
-      if (typeof output.data !== 'string') continue;
-      const f = parseFrame(output.data);
-      if (!f || typeof f !== 'object') continue;
-      const delta = provider === 'claude-code' ? f.type === 'stream_event' && f.event?.type === 'content_block_delta' && f.event?.delta?.type === 'text_delta' && f.event.delta.text
-        : provider === 'codex' ? f.method === 'item/agentMessage/delta' && f.params?.delta
-        : provider === 'antigravity' && f.method === 'session/update' && f.params?.update?.sessionUpdate === 'agent_message_chunk' && f.params.update.content?.text;
-      const completed = provider === 'claude-code' ? (f.type === 'assistant' && Array.isArray(f.message?.content) && f.message.content.some((c) => c?.type === 'text' && c.text)) || (f.type === 'result' && f.subtype === 'success' && f.result)
-        : provider === 'codex' && ((f.type === 'item.completed' && f.item?.type === 'agent_message' && f.item.text) || (f.method === 'item/completed' && f.params?.item?.type === 'agentMessage' && f.params.item.text));
-      if (!answerFound && (delta || completed)) { group.first_answer.push(output.atMs); answerFound = true; }
-      if (!tokenFound && delta) { group.first_token.push(output.atMs); tokenFound = true; }
+      if (!isOutputAtOrAfterRequest(output, promptSubmitRequest)) continue;
+      const isDelta = isTokenDeltaFrame(provider, output.frame);
+      const isCompleted = !isDelta && isCompletedAnswerFrame(provider, output.frame);
+      if (!answerFound && (isDelta || isCompleted)) {
+        group.first_answer.push(output.atMs);
+        answerFound = true;
+      }
+      if (!tokenFound && isDelta) {
+        group.first_token.push(output.atMs);
+        tokenFound = true;
+      }
+      if (answerFound && tokenFound) break;
     }
-    const init = frames.find((w) => w.frame?.method === 'initialize' && w.frame.id !== undefined && isFiniteNonNegativeNumber(w.atMs));
-    if (init) {
-      const response = outputs.find((o) => {
-        if (!isFiniteNonNegativeNumber(o.atMs) || o.atMs <= init.atMs || typeof o.data !== 'string') return false;
-        const f = parseFrame(o.data);
-        return f && typeof f === 'object' && f.id === init.frame.id && f.result !== undefined;
-      });
-      if (response) group.startup_initialize.push(response.atMs);
+
+    const initRequest =
+      stdinFrames.find(
+        (w) => isPlainRecord(w.frame) && w.frame.method === 'initialize' && w.frame.id !== undefined,
+      ) ?? null;
+    const initResponse = findMatchingRpcResponse(outputs, initRequest);
+    if (initResponse && isFiniteNonNegativeNumber(initResponse.atMs)) {
+      group.startup_initialize.push(initResponse.atMs);
+      group.startup_signals.initialize_response = (group.startup_signals.initialize_response ?? 0) + 1;
     }
+
+    const sessionSetupRequest =
+      stdinFrames.find(
+        (w) =>
+          isPlainRecord(w.frame) &&
+          typeof w.frame.method === 'string' &&
+          (SESSION_START_METHODS.has(w.frame.method) || SESSION_RESUME_METHODS.has(w.frame.method)) &&
+          w.frame.id !== undefined,
+      ) ?? null;
+    const sessionSetupResponse = findMatchingRpcResponse(outputs, sessionSetupRequest);
+    if (sessionSetupResponse && isFiniteNonNegativeNumber(sessionSetupResponse.atMs)) {
+      group.startup_ready.push(sessionSetupResponse.atMs);
+      group.startup_signals.session_response = (group.startup_signals.session_response ?? 0) + 1;
+    } else if (provider === 'claude-code') {
+      const systemInit = outputs.find(
+        (output) =>
+          isPlainRecord(output.frame) && output.frame.type === 'system' && output.frame.subtype === 'init',
+      );
+      if (systemInit && isFiniteNonNegativeNumber(systemInit.atMs)) {
+        group.startup_ready.push(systemInit.atMs);
+        group.startup_signals.system_init = (group.startup_signals.system_init ?? 0) + 1;
+      }
+    } else if (provider === 'codex') {
+      const threadStarted = outputs.find(
+        (output) => isPlainRecord(output.frame) && output.frame.type === 'thread.started',
+      );
+      if (threadStarted && isFiniteNonNegativeNumber(threadStarted.atMs)) {
+        group.startup_ready.push(threadStarted.atMs);
+        group.startup_signals.thread_started = (group.startup_signals.thread_started ?? 0) + 1;
+      }
+    }
+
     group.total_values.push(r.durationMs);
   }
-  return [...groups.values()].map(({ first_output, first_token, first_answer, startup_initialize, total_values, ...group }) => ({
-    ...group, first_output: metric(first_output), first_token: metric(first_token), first_answer: metric(first_answer),
-    total: metric(total_values), startup_initialize: metric(startup_initialize),
-  }));
+
+  const summarizedGroups = [...groups.values()]
+    .sort(compareGroupKeys)
+    .map(
+      ({
+        first_output,
+        first_token,
+        first_answer,
+        startup_initialize,
+        startup_ready,
+        startup_signals,
+        total_values,
+        ...group
+      }) => ({
+        ...group,
+        first_output: summarizeMetric(first_output),
+        first_token: summarizeMetric(first_token),
+        first_answer: summarizeMetric(first_answer),
+        total: summarizeMetric(total_values),
+        startup_initialize: summarizeMetric(startup_initialize),
+        startup_ready: summarizeMetric(startup_ready),
+        startup_signals,
+      }),
+    );
+
+  return {
+    coverage: {
+      total_files: items.length,
+      valid,
+      invalid,
+      by_status: byStatus,
+      missing_metadata: missingMetadata,
+    },
+    groups: summarizedGroups,
+  };
+}
+
+export function measureRecordings(recordings) {
+  return summarizeRecordingSet(recordings).groups;
+}
+
+function diffOrNull(before, after) {
+  return typeof before === 'number' && typeof after === 'number' ? after - before : null;
+}
+
+export function compareRecordings(baselineRecordings, v016Recordings) {
+  const baseline = summarizeRecordingSet(baselineRecordings);
+  const v016 = summarizeRecordingSet(v016Recordings);
+
+  const byKey = new Map();
+  const metricNames = ['first_output', 'first_token', 'first_answer', 'total', 'startup_initialize', 'startup_ready'];
+
+  for (const group of baseline.groups) {
+    if (group.status !== 'success') continue;
+    const key = { provider: group.provider, path: group.path, surface: group.surface, turn: group.turn };
+    const id = JSON.stringify(key);
+    byKey.set(id, { key, baseline: group, v016: null });
+  }
+  for (const group of v016.groups) {
+    if (group.status !== 'success') continue;
+    const key = { provider: group.provider, path: group.path, surface: group.surface, turn: group.turn };
+    const id = JSON.stringify(key);
+    const existing = byKey.get(id);
+    if (existing) {
+      existing.v016 = group;
+    } else {
+      byKey.set(id, { key, baseline: null, v016: group });
+    }
+  }
+
+  const comparison = [...byKey.values()]
+    .sort((a, b) => compareGroupKeys({ ...a.key, status: '' }, { ...b.key, status: '' }))
+    .map(({ key, baseline: base, v016: curr }) => {
+      const delta_p50_ms = {};
+      const delta_max_ms = {};
+      for (const m of metricNames) {
+        delta_p50_ms[m] = diffOrNull(base?.[m]?.p50_ms, curr?.[m]?.p50_ms);
+        delta_max_ms[m] = diffOrNull(base?.[m]?.max_ms, curr?.[m]?.max_ms);
+      }
+      return {
+        ...key,
+        coverage: base && curr ? 'matched' : base ? 'baseline_only' : 'v016_only',
+        baseline_samples: base?.samples ?? 0,
+        v016_samples: curr?.samples ?? 0,
+        delta_p50_ms,
+        delta_max_ms,
+      };
+    });
+
+  return {
+    timing_origin: 'runner_invocation',
+    d9_threshold_ms: D9_COLD_START_THRESHOLD_MS,
+    baseline,
+    v016,
+    comparison,
+  };
+}
+
+function readRecordingDirectorySafe(directory) {
+  return fs
+    .readdirSync(directory)
+    .filter((f) => f.endsWith('.json'))
+    .sort()
+    .map((f) => {
+      try {
+        const fullPath = path.join(directory, f);
+        if (!fs.statSync(fullPath).isFile()) return null;
+        return JSON.parse(fs.readFileSync(fullPath, 'utf8'));
+      } catch {
+        return null;
+      }
+    });
+}
+
+function isExistingDirectory(targetPath) {
+  if (!targetPath) return false;
+  try {
+    return fs.statSync(targetPath).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function main() {
   const [cmd, dir, name, ...rest] = process.argv.slice(2);
-  if (!cmd || !dir || !fs.existsSync(dir)) {
-    console.error('usage: recordings.mjs summary <dir> | transcript <dir> <name> [--provider <id>]');
+  if (!cmd || !dir || !isExistingDirectory(dir)) {
+    console.error(
+      'usage: recordings.mjs summary <dir> | transcript <dir> <name> [--provider <id>] | measure <baseline-dir> <v0.16-dir>',
+    );
     process.exit(2);
   }
 
-  const recordings = cmd === 'measure' ? [] : fs
-    .readdirSync(dir)
-    .filter((f) => f.endsWith('.json'))
-    .sort()
-    .map((f) => ({ file: f, ...JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) }));
+  const recordings =
+    cmd === 'measure'
+      ? []
+      : fs
+          .readdirSync(dir)
+          .filter((f) => f.endsWith('.json'))
+          .sort()
+          .map((f) => ({ file: f, ...JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8')) }));
 
   const pct = (values, p) => {
     const v = values.filter((x) => typeof x === 'number').sort((a, b) => a - b);
@@ -612,13 +1083,13 @@ function main() {
   };
 
   if (cmd === 'measure') {
-    if (!name || !fs.existsSync(name)) { console.error('usage: recordings.mjs measure <baseline-dir> <v0.16-dir>'); process.exit(2); }
-    const read = (directory) => fs.readdirSync(directory).filter((f) => f.endsWith('.json')).sort().map((f) => {
-      try { return JSON.parse(fs.readFileSync(path.join(directory, f), 'utf8')); } catch { return null; }
-    });
-    const baseline = read(dir);
-    const current = read(name);
-    process.stdout.write(`${JSON.stringify({ baseline: { invalid: baseline.filter((r) => !r || typeof r !== 'object' || Array.isArray(r)).length, groups: measureRecordings(baseline) }, v016: { invalid: current.filter((r) => !r || typeof r !== 'object' || Array.isArray(r)).length, groups: measureRecordings(current) } }, null, 2)}\n`);
+    if (!isExistingDirectory(name)) {
+      console.error('usage: recordings.mjs measure <baseline-dir> <v0.16-dir>');
+      process.exit(2);
+    }
+    const baseline = readRecordingDirectorySafe(dir);
+    const current = readRecordingDirectorySafe(name);
+    process.stdout.write(`${JSON.stringify(compareRecordings(baseline, current), null, 2)}\n`);
   } else if (cmd === 'summary') {
     const groups = new Map();
     for (const r of recordings) {
