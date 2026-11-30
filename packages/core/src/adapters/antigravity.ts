@@ -308,6 +308,9 @@ export class AntigravityAdapter implements CliAdapter {
   }
 
   async runTurn(options: AdapterTurnOptions): Promise<AdapterTurnResult> {
+    const onTurnStarted = options.onTurnStarted;
+    let started = false;
+    options = { ...options, onTurnStarted: () => { if (!started) { started = true; onTurnStarted?.(); } } };
     const binaryPath = await this.runner.which(this.binary);
     if (!binaryPath) {
       throw new Error('Antigravity CLI (agy) is not installed');
@@ -389,6 +392,7 @@ export class AntigravityAdapter implements CliAdapter {
           if (!trimmed.startsWith('{')) return;
           try {
             const ev = JSON.parse(trimmed) as Record<string, unknown>;
+            if (ev.type === 'init' || ev.init && typeof ev.init === 'object') options.onTurnStarted?.();
             if (typeof ev.conversation_id === 'string' && ev.conversation_id) {
               sessionId = ev.conversation_id;
             }
@@ -494,6 +498,7 @@ export class AntigravityAdapter implements CliAdapter {
         },
       }, (method, params) => {
         if (method !== 'session/update' || params.sessionId !== sessionId || !submitted) return;
+        options.onTurnStarted?.();
         const update = object(params.update);
         const content = object(update.content);
         if (update.sessionUpdate === 'agent_message_chunk' && typeof content.text === 'string') {
@@ -561,6 +566,7 @@ export class AntigravityAdapter implements CliAdapter {
         return prompt;
       }, (method) => method === 'session/request_permission' ? { outcome: { outcome: 'cancelled' } } : undefined);
       let structuredOutput: unknown;
+      if (result.stopReason === 'end_turn') options.onTurnStarted?.();
       try { structuredOutput = JSON.parse(text); } catch { /* Plain text is valid. */ }
       const aborted = result.stopReason === 'cancelled' || cancelled;
       return {

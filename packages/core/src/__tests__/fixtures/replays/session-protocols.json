@@ -158,6 +158,10 @@
         },
         {
           "type": "emit_inbound",
+          "frame": { "method": "turn/started", "params": { "threadId": "codex-thread-1", "turn": { "id": "codex-turn-1" } } }
+        },
+        {
+          "type": "emit_inbound",
           "frame": { "jsonrpc": "2.0", "id": 3, "result": { "turn": { "id": "codex-turn-1" } } }
         },
         {
@@ -176,6 +180,22 @@
         {
           "type": "emit_inbound",
           "frame": { "jsonrpc": "2.0", "id": 4, "result": {} }
+        },
+        {
+          "type": "emit_inbound",
+          "frame": { "method": "item/started", "params": { "threadId": "codex-thread-1", "item": { "id": "cmd-1", "type": "commandExecution", "command": "test" } } }
+        },
+        {
+          "type": "emit_inbound",
+          "frame": { "method": "item/commandExecution/outputDelta", "params": { "threadId": "codex-thread-1", "itemId": "cmd-1", "delta": "first\n" } }
+        },
+        {
+          "type": "emit_inbound",
+          "frame": { "method": "item/commandExecution/outputDelta", "params": { "threadId": "codex-thread-1", "itemId": "cmd-1", "delta": "second\n" } }
+        },
+        {
+          "type": "emit_inbound",
+          "frame": { "method": "item/completed", "params": { "threadId": "codex-thread-1", "item": { "id": "cmd-1", "type": "commandExecution", "command": "test", "aggregatedOutput": "first\nsecond\n", "exitCode": 0 } } }
         },
         {
           "type": "emit_inbound",

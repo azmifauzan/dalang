@@ -309,6 +309,9 @@ export class CodexAdapter implements CliAdapter {
   }
 
   async runTurn(options: AdapterTurnOptions): Promise<AdapterTurnResult> {
+    const onTurnStarted = options.onTurnStarted;
+    let started = false;
+    options = { ...options, onTurnStarted: () => { if (!started) { started = true; onTurnStarted?.(); } } };
     const binaryPath = await this.runner.which(this.binary);
     if (!binaryPath) {
       throw new Error('Codex CLI (codex) is not installed');
@@ -405,6 +408,7 @@ export class CodexAdapter implements CliAdapter {
           if (!trimmed.startsWith('{')) return;
           try {
             const ev = JSON.parse(trimmed) as Record<string, unknown>;
+            if (ev.type === 'turn.started') options.onTurnStarted?.();
             if (ev.type === 'thread.started' && typeof ev.thread_id === 'string') {
               sessionId = ev.thread_id;
             }
@@ -523,6 +527,11 @@ export class CodexAdapter implements CliAdapter {
         },
       }, (method, params) => {
         if (params.threadId !== sessionId) return;
+        if (method === 'turn/started' && submitted) options.onTurnStarted?.();
+        if (method === 'item/commandExecution/outputDelta' && submitted && typeof params.delta === 'string') {
+          log({ type: 'item.command_output.delta', item_id: params.itemId, delta: params.delta });
+          return;
+        }
         if (method === 'error' && (!turnId || params.turnId === turnId)) {
           const error = object(params.error);
           lastProviderError = [error.message, error.additionalDetails]
@@ -610,6 +619,7 @@ export class CodexAdapter implements CliAdapter {
         const activeId = object(started.turn).id;
         if (typeof activeId !== 'string') throw new Error('Codex did not return a turn ID.');
         turnId = activeId;
+        options.onTurnStarted?.();
         options.onControls?.({
           steer: async (text) => {
             await rpc.request('turn/steer', { threadId: id, expectedTurnId: activeId, input: [textInput(text)] });
