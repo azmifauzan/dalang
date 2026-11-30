@@ -3,15 +3,47 @@ import type { DalangEvent } from '@dalang/core';
 type Log = Extract<DalangEvent, { type: 'run.log' }>;
 type Sink = { bufferedAmount: number; send: (data: string) => void };
 type Tail = { events: Log[]; first: number; next: number; bytes: number };
+type Subscription = { cursor: number; finishing: boolean };
+
 const MAX_BYTES = 64 * 1024;
 const MAX_LINES = 300;
 const MAX_RUNS = 100;
 const MAX_BUFFERED = 256 * 1024;
+const TRUNCATED_SUFFIX = ' ... [truncated]';
+
+function boundLine(line: string): string {
+  if (Buffer.byteLength(line, 'utf8') <= MAX_BYTES) return line;
+  const budget = Math.max(0, MAX_BYTES - Buffer.byteLength(TRUNCATED_SUFFIX, 'utf8'));
+  let end = 0;
+  let used = 0;
+  for (const ch of line) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (used + chBytes > budget) break;
+    used += chBytes;
+    end += ch.length;
+  }
+  return `${line.slice(0, end)}${TRUNCATED_SUFFIX}`;
+}
 
 export class RunOutputHub {
   private tails = new Map<string, Tail>();
-  private subscribers = new Map<Sink, Map<string, number>>();
+  private subscribers = new Map<Sink, Map<string, Subscription>>();
   private timer: ReturnType<typeof setInterval> | undefined;
+
+  private stopTimerIfIdle(): void {
+    if (this.subscribers.size === 0 && this.timer) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
+  }
+
+  private removeRunSubscription(sink: Sink, runId: string): void {
+    const runs = this.subscribers.get(sink);
+    if (!runs) return;
+    runs.delete(runId);
+    if (runs.size === 0) this.subscribers.delete(sink);
+    this.stopTimerIfIdle();
+  }
 
   append(event: Log): void {
     let tail = this.tails.get(event.runId);
@@ -22,16 +54,18 @@ export class RunOutputHub {
         const oldest = this.tails.keys().next().value!;
         this.tails.delete(oldest);
         for (const runs of this.subscribers.values()) {
-          if (runs.has(oldest)) runs.set(oldest, -1);
+          const sub = runs.get(oldest);
+          if (sub) sub.cursor = -1;
         }
       }
     }
-    const bounded = { ...event, line: event.line.slice(-MAX_BYTES / 4) };
+    const line = boundLine(event.line);
+    const bounded = line === event.line ? event : { ...event, line };
     tail.events.push(bounded);
-    tail.bytes += Buffer.byteLength(bounded.line);
+    tail.bytes += Buffer.byteLength(bounded.line, 'utf8');
     tail.next++;
     while (tail.events.length > MAX_LINES || tail.bytes > MAX_BYTES) {
-      tail.bytes -= Buffer.byteLength(tail.events.shift()!.line);
+      tail.bytes -= Buffer.byteLength(tail.events.shift()!.line, 'utf8');
       tail.first++;
     }
   }
@@ -39,21 +73,44 @@ export class RunOutputHub {
   subscribe(sink: Sink, runId: string): void {
     let runs = this.subscribers.get(sink);
     if (!runs) this.subscribers.set(sink, runs = new Map());
-    if (!runs.has(runId)) runs.set(runId, 0);
+    const existing = runs.get(runId);
+    if (!existing) {
+      // Start cursor at -1 so the first frame of every new subscription sets reset=true.
+      runs.set(runId, { cursor: -1, finishing: false });
+    } else {
+      existing.finishing = false;
+    }
     if (!this.timer) {
       this.timer = setInterval(() => this.flush(), 100);
       this.timer.unref?.();
     }
   }
 
+  finishRun(runId: string, sink?: Sink): void {
+    const entries: Array<[Sink, Map<string, Subscription>]> = sink
+      ? (this.subscribers.has(sink) ? [[sink, this.subscribers.get(sink)!]] : [])
+      : Array.from(this.subscribers.entries());
+    for (const [, runs] of entries) {
+      const sub = runs.get(runId);
+      if (sub) sub.finishing = true;
+    }
+    this.flush(sink ? { sink, runId } : { runId });
+  }
+
   unsubscribe(sink: Sink, runId?: string): void {
     const runs = this.subscribers.get(sink);
-    if (runId) runs?.delete(runId);
-    if (!runId || runs?.size === 0) this.subscribers.delete(sink);
-    if (this.subscribers.size === 0 && this.timer) {
-      clearInterval(this.timer);
-      this.timer = undefined;
+    if (!runs) return;
+    if (!runId) {
+      this.subscribers.delete(sink);
+      this.stopTimerIfIdle();
+      return;
     }
+    const sub = runs.get(runId);
+    if (!sub) return;
+    const tail = this.tails.get(runId);
+    // Keep a finishing subscription with unsent tail alive until backpressure drains.
+    if (sub.finishing && tail && sub.cursor < tail.next) return;
+    this.removeRunSubscription(sink, runId);
   }
 
   clear(): void {
@@ -66,22 +123,31 @@ export class RunOutputHub {
   }
 
   flush(filter?: { sink?: Sink; runId?: string }): void {
-    const entries: Array<[Sink, Map<string, number>]> = filter?.sink
+    const entries: Array<[Sink, Map<string, Subscription>]> = filter?.sink
       ? (this.subscribers.has(filter.sink) ? [[filter.sink, this.subscribers.get(filter.sink)!]] : [])
       : Array.from(this.subscribers.entries());
     for (const [sink, runs] of entries) {
-      if (sink.bufferedAmount > MAX_BUFFERED) continue;
-      const targets: Array<[string, number]> = filter?.runId
+      if (!this.subscribers.has(sink)) continue;
+      const targets: Array<[string, Subscription]> = filter?.runId
         ? (runs.has(filter.runId) ? [[filter.runId, runs.get(filter.runId)!]] : [])
         : Array.from(runs.entries());
-      for (const [runId, cursor] of targets) {
-        if (!this.subscribers.has(sink) || sink.bufferedAmount > MAX_BUFFERED) break;
+      for (const [runId, sub] of targets) {
+        if (!this.subscribers.has(sink)) break;
         const tail = this.tails.get(runId);
-        if (!tail || cursor >= tail.next) continue;
-        const reset = cursor < tail.first;
-        const events = tail.events.slice(Math.max(0, cursor - tail.first));
-        if (events.length === 0) continue;
+        if (!tail || sub.cursor >= tail.next) {
+          if (sub.finishing) this.removeRunSubscription(sink, runId);
+          continue;
+        }
+        if (sink.bufferedAmount > MAX_BUFFERED) break;
+        const reset = sub.cursor < tail.first;
+        const offset = Math.max(0, sub.cursor - tail.first);
+        const events = tail.events.slice(offset);
+        if (events.length === 0) {
+          if (sub.finishing) this.removeRunSubscription(sink, runId);
+          continue;
+        }
         const first = events[0]!;
+        const startSeq = tail.first + offset;
         try {
           sink.send(JSON.stringify({
             type: 'run.output',
@@ -89,11 +155,13 @@ export class RunOutputHub {
             projectId: first.projectId,
             ...(first.sessionId ? { sessionId: first.sessionId } : {}),
             taskId: first.taskId,
+            startSeq,
             lines: events.map((event) => event.line),
             reset,
           }));
           if (!this.subscribers.has(sink)) break;
-          runs.set(runId, tail.next);
+          sub.cursor = tail.next;
+          if (sub.finishing) this.removeRunSubscription(sink, runId);
         } catch {
           this.unsubscribe(sink);
           break;

@@ -287,6 +287,10 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
     db.close();
     const server = await createDalangServer({ dbPath, enableScheduler: false });
     cleanups.push(server.close);
+    // Mark seeded runs active after server startup recovery so they represent live running runs.
+    const markRunning = openDatabase(dbPath);
+    markRunning.sqlite.prepare("UPDATE runs SET status = 'running' WHERE id IN ('r1', 'r2')").run();
+    markRunning.close();
     await server.app.ready();
     const a = await server.app.injectWS('/ws', { headers: { host: 'localhost' } });
     const b = await server.app.injectWS('/ws', { headers: { host: 'localhost' } });
@@ -312,6 +316,11 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
     await waitFor(() => framesA.join('').includes('lead-one') && framesB.join('').includes('lead-two'));
     expect(framesA.join('')).not.toContain('lead-two');
     expect(framesB.join('')).not.toContain('lead-one');
+    // Another project's session change notifies the sidebar with a log-free projects.updated frame only.
+    const framesBBeforeP1Session = framesB.length;
+    server.events.emitEvent({ type: 'sessions.updated', projectId: 'p1', sessionId: 's1' });
+    await waitFor(() => framesB.length > framesBBeforeP1Session);
+    expect(JSON.parse(framesB.at(-1)!)).toEqual({ type: 'projects.updated' });
     // Subscribing to a valid run in the subscribed project delivers only that run's log.
     send(a, { type: 'run.subscribe', runId: 'r1' });
     send(b, { type: 'run.subscribe', runId: 'r2' });
@@ -497,6 +506,10 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
         wsHeartbeatIntervalMs: HEARTBEAT_MS,
       });
       cleanups.push(server.close);
+      // Mark seeded run active after startup recovery so subscribing keeps the hub timer alive until logout.
+      const markRunning = openDatabase(dbPath);
+      markRunning.sqlite.prepare("UPDATE runs SET status = 'running' WHERE id = 'r-auth'").run();
+      markRunning.close();
       const { app } = server;
       await app.ready();
 
@@ -598,6 +611,32 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       expect(s1Res.statusCode).toBe(201);
       const s1 = s1Res.json().session as { id: string };
 
+      const sWorkRes = await server1.app.inject({
+        method: 'POST',
+        url: `/api/projects/${p1.id}/sessions`,
+        payload: { mode: 'full', title: 'Alpha Active Run' },
+      });
+      expect(sWorkRes.statusCode).toBe(201);
+      const sWork = sWorkRes.json().session as { id: string };
+
+      // Seed an approved plan + running task + running run on Alpha so we can verify A -> B -> A replay without duplication.
+      const seedDb = openDatabase(dbPath);
+      const profileRow = seedDb.sqlite.prepare('SELECT id FROM agent_profiles LIMIT 1').get() as { id: string };
+      const nowIso = new Date().toISOString();
+      seedDb.sqlite
+        .prepare("INSERT INTO briefs (id, project_id, session_id, version, status, file_path, created_at, approved_at) VALUES ('brief-a', ?, ?, 1, 'approved', '.dalang/brief.v1.json', ?, ?)")
+        .run(p1.id, sWork.id, nowIso, nowIso);
+      seedDb.sqlite
+        .prepare("INSERT INTO plans (id, project_id, session_id, brief_id, version, status, file_path, created_at, approved_at) VALUES ('plan-a', ?, ?, 'brief-a', 1, 'approved', '.dalang/plan.json', ?, ?)")
+        .run(p1.id, sWork.id, nowIso, nowIso);
+      seedDb.sqlite
+        .prepare("INSERT INTO tasks (id, plan_id, external_id, title, milestone, role, complexity, status, position, goal, created_at, updated_at) VALUES ('task-a', 'plan-a', 'T-1', 'Stream logs cleanly', 'M1', 'engineer', 'low', 'running', 0, 'Test live replay', ?, ?)")
+        .run(nowIso, nowIso);
+      seedDb.sqlite
+        .prepare("INSERT INTO runs (id, project_id, task_id, profile_id, provider, status, started_at, log_path) VALUES ('run-a', ?, 'task-a', ?, 'claude-code', 'running', ?, '.dalang/logs/run-a.log')")
+        .run(p1.id, profileRow.id, nowIso);
+      seedDb.close();
+
       await server1.app.listen({ host: '127.0.0.1', port: 0 });
       const addr = server1.app.server.address();
       const port = typeof addr === 'object' && addr ? addr.port : 0;
@@ -673,6 +712,51 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       const baselineWindowListeners = await cdp.evalJs<number>(`window.__wsProbe.activeWindowListeners`);
       expect(baselineWindowListeners).toBeGreaterThanOrEqual(3);
 
+      // Open Alpha's active Full session so WorkView displays live logs & activity, and emit initial run logs.
+      await cdp.evalJs<boolean>(`
+        (() => {
+          const btn = Array.from(document.querySelectorAll('button')).find((b) =>
+            (b.textContent || '').includes('Alpha Active Run'),
+          );
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()
+      `);
+      await waitFor(
+        () => cdp.evalJs<boolean>(`document.body.innerText.includes('Stream logs cleanly')`),
+        8000,
+        'Alpha WorkView loaded',
+      );
+      const writeToolLine = JSON.stringify({
+        type: 'assistant',
+        message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: 'src/no-dup-target.ts' } }] },
+      });
+      server1.events.emitEvent({
+        type: 'run.log',
+        projectId: p1.id,
+        sessionId: sWork.id,
+        taskId: 'task-a',
+        runId: 'run-a',
+        line: writeToolLine,
+      });
+      server1.events.emitEvent({
+        type: 'run.log',
+        projectId: p1.id,
+        sessionId: sWork.id,
+        taskId: 'task-a',
+        runId: 'run-a',
+        line: 'ALPHA_UNIQUE_LOG_LINE',
+      });
+      await waitFor(
+        () =>
+          cdp.evalJs<boolean>(
+            `document.body.innerText.includes('src/no-dup-target.ts') && document.body.innerText.includes('ALPHA_UNIQUE_LOG_LINE')`,
+          ),
+        8000,
+        'initial run log and activity rendered on Alpha',
+      );
+
       // Project changes reuse the same socket and listeners.
       const clickedBeta = await cdp.evalJs<boolean>(`
         (() => {
@@ -706,7 +790,26 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
         'project switch keeps one WS',
       );
 
-      // Switch back to Project Alpha and reopen the session before restarting the server.
+      // While viewing Beta, Alpha changes (session rename + working status) within React Query's 10s staleTime.
+      // projects.updated must refresh Alpha's sidebar working dot even while Beta is active.
+      const renamedWhileOnBeta = await server1.app.inject({
+        method: 'PATCH',
+        url: `/api/projects/${p1.id}/sessions/${s1.id}`,
+        payload: { title: 'Updated While On Beta' },
+      });
+      expect(renamedWhileOnBeta.statusCode).toBe(200);
+      const markWorkingDb = openDatabase(dbPath);
+      markWorkingDb.sqlite.prepare("UPDATE sessions SET work_state = 'working' WHERE id = ?").run(sWork.id);
+      markWorkingDb.close();
+      server1.events.emitEvent({ type: 'sessions.updated', projectId: p1.id, sessionId: sWork.id });
+      await waitFor(
+        () => cdp.evalJs<boolean>(`Boolean(document.querySelector('[aria-label="Working"], [aria-label="Bekerja"]'))`),
+        8000,
+        'sidebar working dot updated for inactive project via projects.updated',
+      );
+
+      // Switch back to Project Alpha: cached sessions must refetch immediately (showing 'Updated While On Beta'),
+      // and replaying run-a's retained tail must NOT duplicate the log line or activity feed entry.
       await cdp.evalJs<boolean>(`
         (() => {
           const btn = Array.from(document.querySelectorAll('button')).find((b) =>
@@ -718,14 +821,60 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
         })()
       `);
       await waitFor(
-        () => cdp.evalJs<boolean>(`document.body.innerText.includes('Before Restart')`),
+        () => cdp.evalJs<boolean>(`document.body.innerText.includes('Updated While On Beta')`),
         8000,
-        'Project Alpha sidebar restored',
+        'Project Alpha sidebar refetched after A -> B -> A switch',
       );
       await cdp.evalJs<boolean>(`
         (() => {
           const btn = Array.from(document.querySelectorAll('button')).find((b) =>
-            (b.textContent || '').includes('Before Restart'),
+            (b.textContent || '').includes('Alpha Active Run'),
+          );
+          if (!btn) return false;
+          btn.click();
+          return true;
+        })()
+      `);
+      await waitFor(
+        () => cdp.evalJs<boolean>(`document.body.innerText.includes('ALPHA_UNIQUE_LOG_LINE')`),
+        8000,
+        'Alpha run tail replayed after switch',
+      );
+      server1.events.emitEvent({
+        type: 'run.log',
+        projectId: p1.id,
+        sessionId: sWork.id,
+        taskId: 'task-a',
+        runId: 'run-a',
+        line: 'ALPHA_AFTER_RETURN_LINE',
+      });
+      await waitFor(
+        () => cdp.evalJs<boolean>(`document.body.innerText.includes('ALPHA_AFTER_RETURN_LINE')`),
+        8000,
+        'Alpha live log continues after switch',
+      );
+      const replayCounts = await cdp.evalJs<{ logCount: number; rawToolLogCount: number; activityCount: number }>(`
+        (() => {
+          const preText = Array.from(document.querySelectorAll('pre')).map((el) => el.innerText).join('\\n');
+          const allText = document.body.innerText;
+          const totalTool = allText.split('src/no-dup-target.ts').length - 1;
+          const rawToolLogCount = preText.split('src/no-dup-target.ts').length - 1;
+          return {
+            logCount: preText.split('ALPHA_UNIQUE_LOG_LINE').length - 1,
+            rawToolLogCount,
+            activityCount: totalTool - rawToolLogCount,
+          };
+        })()
+      `);
+      expect(replayCounts.logCount).toBe(1);
+      expect(replayCounts.rawToolLogCount).toBe(1);
+      expect(replayCounts.activityCount).toBe(1);
+
+      // Open the Ask session ('Updated While On Beta') before restarting the server.
+      await cdp.evalJs<boolean>(`
+        (() => {
+          const btn = Array.from(document.querySelectorAll('button')).find((b) =>
+            (b.textContent || '').includes('Updated While On Beta'),
           );
           if (!btn) return false;
           btn.click();

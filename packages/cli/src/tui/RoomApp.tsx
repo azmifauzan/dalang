@@ -228,14 +228,23 @@ export function RoomApp({
   const sendWsRef = useRef<((command: object) => void) | null>(null);
   const executionRef = useRef(execution);
   executionRef.current = execution;
+  const prevSubscribedProjectRef = useRef<string | null | undefined>(undefined);
   useEffect(() => {
+    const prevProjectId = prevSubscribedProjectRef.current;
+    prevSubscribedProjectRef.current = activeProjectId;
+    if (prevProjectId !== undefined && prevProjectId !== activeProjectId) {
+      setActivityPreviews(new Map());
+      setLiveSlotWaits(new Map());
+      setLiveRunProgress(new Map());
+      liveReplies.clear();
+    }
     const send = sendWsRef.current;
     if (!send) return;
     send(activeProjectId ? { type: 'project.subscribe', projectId: activeProjectId } : { type: 'project.unsubscribe' });
     if (activeProjectId === executionRef.current?.projectId) {
       for (const run of executionRef.current.activeRuns) send({ type: 'run.subscribe', runId: run.id });
     }
-  }, [activeProjectId]);
+  }, [activeProjectId, liveReplies]);
   useEffect(() => {
     if (execution?.projectId !== activeProjectId) return;
     for (const run of execution.activeRuns) sendWsRef.current?.({ type: 'run.subscribe', runId: run.id });

@@ -347,10 +347,20 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     return { update: await updateCheckService.getStatus({ force }) };
   });
 
+  const PROJECT_LIST_EVENTS = new Set([
+    'sessions.updated',
+    'brief.updated',
+    'plan.updated',
+    'review.finished',
+    'integration.finished',
+    'automation.updated',
+    'automation.triggered',
+    'automation.finished',
+  ]);
   const outputHub = new RunOutputHub();
   const stopOutputHub = events.onEvent((event) => {
     if (event.type === 'run.log') outputHub.append(event);
-    if (event.type === 'run.finished') outputHub.flush({ runId: event.runId });
+    if (event.type === 'run.finished') outputHub.finishRun(event.runId);
   });
   const projectExists = conn.sqlite.prepare('SELECT 1 FROM projects WHERE id = ?');
   const runExists = conn.sqlite.prepare('SELECT status FROM runs WHERE id = ? AND project_id = ?');
@@ -490,7 +500,12 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
         return;
       }
       if (event.type === 'run.log') return;
-      if ('projectId' in event && event.projectId !== projectId) return;
+      if ('projectId' in event && event.projectId !== projectId) {
+        if (PROJECT_LIST_EVENTS.has(event.type) && socket.readyState === socket.OPEN) {
+          socket.send(JSON.stringify({ type: 'projects.updated' }));
+        }
+        return;
+      }
       if (socket.readyState === socket.OPEN) {
         socket.send(JSON.stringify(event));
       }
@@ -525,7 +540,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
           const run = runExists.get(command.runId, projectId) as { status: string } | undefined;
           if (run) {
             outputHub.subscribe(sink, command.runId);
-            if (run.status !== 'running') outputHub.flush({ sink, runId: command.runId });
+            if (run.status !== 'running') outputHub.finishRun(command.runId, sink);
           }
         }
       } catch {

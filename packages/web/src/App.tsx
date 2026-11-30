@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   ProjectSummary,
   ProviderId,
@@ -416,25 +416,118 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       });
   };
 
+  const runLastActivitySeqRef = useRef<Record<string, number>>({});
   const wsSocketRef = useRef<WebSocket | null>(null);
   const wsProjectRef = useRef(activeProjectId);
   wsProjectRef.current = activeProjectId;
+
+  const resetTransientLiveState = useCallback(() => {
+    setLiveBySession({});
+    setNewestLiveSessionId(null);
+    setRunLogsByRunId({});
+    setRunTurnsByRunId({});
+  }, []);
+
+  const invalidateProjectQueries = useCallback(
+    (targetProjectId: string | null) => {
+      void qc.invalidateQueries({ queryKey: ['projects'] });
+      if (!targetProjectId) return;
+      void qc.invalidateQueries({ queryKey: ['sessions', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['session-detail', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['session-context', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['task-handoffs', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['discuss', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['briefs', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['plan', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['execution', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['guard', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['task-diff', targetProjectId] });
+      void qc.invalidateQueries({ queryKey: ['run-log', targetProjectId] });
+    },
+    [qc],
+  );
+
+  const collectActiveRunIds = useCallback(
+    (projectId: string | null): string[] => {
+      if (!projectId) return [];
+      const ids = new Set<string>();
+      const executions = qc.getQueriesData<{
+        execution?: { projectId?: string; activeRuns?: Array<{ id: string }>; activeRun?: { id: string } | null } | null;
+      }>({ queryKey: ['execution', projectId] });
+      for (const [, data] of executions) {
+        const exec = data?.execution;
+        if (exec?.projectId === projectId) {
+          for (const run of exec.activeRuns ?? []) ids.add(run.id);
+          if (exec.activeRun) ids.add(exec.activeRun.id);
+        }
+      }
+      const details = qc.getQueriesData<{
+        detail?: {
+          projectId?: string;
+          execution?: { projectId?: string; activeRuns?: Array<{ id: string }>; activeRun?: { id: string } | null } | null;
+        };
+      }>({ queryKey: ['session-detail', projectId] });
+      for (const [, data] of details) {
+        const exec = data?.detail?.execution;
+        if (exec && (exec.projectId === projectId || data?.detail?.projectId === projectId)) {
+          for (const run of exec.activeRuns ?? []) ids.add(run.id);
+          if (exec.activeRun) ids.add(exec.activeRun.id);
+        }
+      }
+      return Array.from(ids);
+    },
+    [qc],
+  );
+
   const wsRunsRef = useRef<string[]>([]);
-  wsRunsRef.current = executionQuery.data?.execution?.projectId === activeProjectId
-    ? (executionQuery.data.execution.activeRuns ?? []).map((run) => run.id) : [];
+  wsRunsRef.current = collectActiveRunIds(activeProjectId);
+
+  const prevSubscribedProjectRef = useRef<string | null | undefined>(undefined);
+  useEffect(() => {
+    const prevProjectId = prevSubscribedProjectRef.current;
+    prevSubscribedProjectRef.current = activeProjectId;
+    const socket = wsSocketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify(
+          activeProjectId
+            ? { type: 'project.subscribe', projectId: activeProjectId }
+            : { type: 'project.unsubscribe' },
+        ),
+      );
+      for (const runId of collectActiveRunIds(activeProjectId)) {
+        socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+      }
+    }
+    if (prevProjectId !== undefined && prevProjectId !== activeProjectId) {
+      resetTransientLiveState();
+      invalidateProjectQueries(activeProjectId);
+    }
+  }, [activeProjectId, collectActiveRunIds, resetTransientLiveState, invalidateProjectQueries]);
+
   useEffect(() => {
     const socket = wsSocketRef.current;
     if (socket?.readyState === WebSocket.OPEN) {
-      socket.send(JSON.stringify(activeProjectId ? { type: 'project.subscribe', projectId: activeProjectId } : { type: 'project.unsubscribe' }));
-      for (const runId of wsRunsRef.current) socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+      for (const runId of collectActiveRunIds(activeProjectId)) {
+        socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+      }
     }
-  }, [activeProjectId]);
+  }, [executionQuery.data, activeProjectId, collectActiveRunIds]);
+
+  // Also subscribe to active runs loaded via Quick mode's session-detail query.
   useEffect(() => {
-    const socket = wsSocketRef.current;
-    if (socket?.readyState === WebSocket.OPEN) {
-      for (const runId of wsRunsRef.current) socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
-    }
-  }, [executionQuery.data, activeProjectId]);
+    return qc.getQueryCache().subscribe((event) => {
+      if (event.type !== 'updated') return;
+      const key = event.query.queryKey;
+      const pid = wsProjectRef.current;
+      if (!pid || (key[0] !== 'session-detail' && key[0] !== 'execution') || key[1] !== pid) return;
+      const socket = wsSocketRef.current;
+      if (socket?.readyState !== WebSocket.OPEN) return;
+      for (const runId of collectActiveRunIds(pid)) {
+        socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+      }
+    });
+  }, [qc, collectActiveRunIds]);
 
   // Persist pending reload across project switches while disconnected so the replacement socket still reloads active state.
   const wsNeedsReloadRef = useRef(false);
@@ -459,31 +552,13 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       }
     };
 
-    const resetTransientLiveState = () => {
-      setLiveBySession({});
-      setNewestLiveSessionId(null);
-      setRunLogsByRunId({});
-      setRunTurnsByRunId({});
-    };
-
     const reloadActiveState = () => {
       resetTransientLiveState();
-      void qc.invalidateQueries({ queryKey: ['projects'] });
       void qc.invalidateQueries({ queryKey: ['providers-status'] });
       void qc.invalidateQueries({ queryKey: ['statistics'] });
       void qc.invalidateQueries({ queryKey: ['automations'] });
       void qc.invalidateQueries({ queryKey: ['automation-runs'] });
-      if (wsProjectRef.current) {
-        void qc.invalidateQueries({ queryKey: ['sessions', wsProjectRef.current] });
-        void qc.invalidateQueries({ queryKey: ['session-detail', wsProjectRef.current] });
-        void qc.invalidateQueries({ queryKey: ['discuss', wsProjectRef.current] });
-        void qc.invalidateQueries({ queryKey: ['briefs', wsProjectRef.current] });
-        void qc.invalidateQueries({ queryKey: ['plan', wsProjectRef.current] });
-        void qc.invalidateQueries({ queryKey: ['execution', wsProjectRef.current] });
-        void qc.invalidateQueries({ queryKey: ['guard', wsProjectRef.current] });
-        void qc.invalidateQueries({ queryKey: ['task-diff', wsProjectRef.current] });
-        void qc.invalidateQueries({ queryKey: ['run-log', wsProjectRef.current] });
-      }
+      invalidateProjectQueries(wsProjectRef.current);
     };
 
     const scheduleReconnect = () => {
@@ -521,7 +596,9 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
         reconnectAttempt = 0;
         if (wsProjectRef.current) {
           socket.send(JSON.stringify({ type: 'project.subscribe', projectId: wsProjectRef.current }));
-          for (const runId of wsRunsRef.current) socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+          for (const runId of collectActiveRunIds(wsProjectRef.current)) {
+            socket.send(JSON.stringify({ type: 'run.subscribe', runId }));
+          }
         }
         if (wsNeedsReloadRef.current) {
           wsNeedsReloadRef.current = false;
@@ -564,6 +641,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             provider?: string;
             line?: string;
             lines?: string[];
+            startSeq?: number;
             text?: string;
             reset?: boolean;
             phase?: string;
@@ -674,6 +752,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             if (socket.readyState === WebSocket.OPEN) {
               socket.send(JSON.stringify({ type: 'run.subscribe', runId: msg.runId }));
             }
+            runLastActivitySeqRef.current[msg.runId] = -1;
             const provider = msg.provider as ProviderId | undefined;
             const profileName = msg.profileName ?? 'executor';
             runMetaByRunIdRef.current[msg.runId] = {
@@ -704,8 +783,14 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
               [msg.runId!]: [...(msg.reset ? [] : prev[msg.runId!] ?? []), ...lines].slice(-300),
             }));
             const meta = runMetaByRunIdRef.current[msg.runId];
-            for (const line of lines) {
-              const parsed = parseRunLogActivity(line, {
+            const startSeq = typeof msg.startSeq === 'number' ? msg.startSeq : null;
+            const lastSeq = runLastActivitySeqRef.current[msg.runId] ?? -1;
+            let maxSeq = lastSeq;
+            for (let i = 0; i < lines.length; i++) {
+              const seq = startSeq !== null ? startSeq + i : null;
+              if (seq !== null && seq <= lastSeq) continue;
+              if (seq !== null && seq > maxSeq) maxSeq = seq;
+              const parsed = parseRunLogActivity(lines[i]!, {
                 projectId: msg.projectId,
                 taskId: msg.taskId ?? meta?.taskId ?? '',
                 profileName: meta?.profileName ?? 'executor',
@@ -713,6 +798,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
               });
               if (parsed) pushActivity(msg.projectId, parsed);
             }
+            if (maxSeq > lastSeq) runLastActivitySeqRef.current[msg.runId] = maxSeq;
           } else if (msg.type === 'run.finished' && msg.projectId) {
             if (msg.runId) {
               if (socket.readyState === WebSocket.OPEN) {
@@ -743,6 +829,8 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
             if (msg.runId) {
               qc.invalidateQueries({ queryKey: ['run-log', msg.projectId, msg.runId] });
             }
+          } else if (msg.type === 'projects.updated') {
+            qc.invalidateQueries({ queryKey: ['projects'] });
           } else if (msg.type === 'provider.updated') {
             qc.invalidateQueries({ queryKey: ['providers-status'] });
             qc.invalidateQueries({ queryKey: ['statistics'] });
@@ -886,7 +974,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       window.removeEventListener('pageshow', onPageShow);
       closeCurrentSocket();
     };
-  }, [authEnabled, qc]);
+  }, [authEnabled, qc, collectActiveRunIds, resetTransientLiveState, invalidateProjectQueries]);
 
   useEffect(() => {
     const base = activeProject ? `${activeProject.name} · DALANG` : 'DALANG';

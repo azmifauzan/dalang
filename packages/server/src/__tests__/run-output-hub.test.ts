@@ -16,22 +16,101 @@ describe('run output hub', () => {
     vi.advanceTimersByTime(99);
     expect(frames).toHaveLength(0);
     vi.advanceTimersByTime(1);
-    expect(JSON.parse(frames[0]!).lines).toEqual(['one', 'two']);
+    expect(JSON.parse(frames[0]!)).toMatchObject({ reset: true, startSeq: 0, lines: ['one', 'two'] });
+    append('three');
+    vi.advanceTimersByTime(100);
+    expect(JSON.parse(frames[1]!)).toMatchObject({ reset: false, startSeq: 2, lines: ['three'] });
     sink.bufferedAmount = 300_000;
     for (let i = 0; i < 400; i++) append(String(i));
     vi.advanceTimersByTime(100);
-    expect(frames).toHaveLength(1);
+    expect(frames).toHaveLength(2);
     sink.bufferedAmount = 0;
     vi.advanceTimersByTime(100);
-    const tail = JSON.parse(frames[1]!);
+    const tail = JSON.parse(frames[2]!) as { reset: boolean; startSeq: number; lines: string[] };
     expect(tail.reset).toBe(true);
+    expect(tail.startSeq).toBe(103);
     expect(tail.lines).toHaveLength(300);
     expect(tail.lines.at(-1)).toBe('399');
     hub.unsubscribe(sink, 'run');
     expect(vi.getTimerCount()).toBe(0);
     append('later');
     vi.advanceTimersByTime(100);
-    expect(frames).toHaveLength(2);
+    expect(frames).toHaveLength(3);
+  });
+
+  it('delivers the final tail to a lagging subscriber even after run.finished and client run.unsubscribe', () => {
+    vi.useFakeTimers();
+    const hub = new RunOutputHub();
+    const frames: string[] = [];
+    const sink = { bufferedAmount: 300_000, send: (frame: string) => frames.push(frame) };
+    hub.subscribe(sink, 'run');
+    const append = (line: string) => hub.append({ type: 'run.log', projectId: 'p', taskId: 't', runId: 'run', line });
+    for (let i = 0; i < 350; i++) append(`line-${i}`);
+    append('final-error-line');
+
+    // Run finishes while socket is still over the bufferedAmount limit, and client immediately sends run.unsubscribe.
+    hub.finishRun('run');
+    hub.unsubscribe(sink, 'run');
+    expect(frames).toHaveLength(0);
+    expect(vi.getTimerCount()).toBe(1);
+
+    // Once backpressure drains, the next tick delivers the bounded final tail and then releases the subscription/timer.
+    sink.bufferedAmount = 0;
+    vi.advanceTimersByTime(100);
+    expect(frames).toHaveLength(1);
+    const payload = JSON.parse(frames[0]!) as { reset: boolean; startSeq: number; lines: string[] };
+    expect(payload.reset).toBe(true);
+    expect(payload.lines).toHaveLength(300);
+    expect(payload.lines.at(-1)).toBe('final-error-line');
+    expect(vi.getTimerCount()).toBe(0);
+
+    // Full sink unsubscribe (e.g. project switch or socket close) still cancels a pending finishing flush immediately.
+    const otherFrames: string[] = [];
+    const otherSink = { bufferedAmount: 300_000, send: (frame: string) => otherFrames.push(frame) };
+    hub.subscribe(otherSink, 'run-2');
+    hub.append({ type: 'run.log', projectId: 'p', taskId: 't', runId: 'run-2', line: 'secret-old-project' });
+    hub.finishRun('run-2');
+    hub.unsubscribe(otherSink);
+    expect(vi.getTimerCount()).toBe(0);
+    otherSink.bufferedAmount = 0;
+    vi.advanceTimersByTime(100);
+    expect(otherFrames).toHaveLength(0);
+  });
+
+  it('preserves long structured lines up to 64 KB and safely truncates larger UTF-8 lines with a marker', () => {
+    vi.useFakeTimers();
+    const hub = new RunOutputHub();
+    const frames: string[] = [];
+    const sink = { bufferedAmount: 0, send: (frame: string) => frames.push(frame) };
+    hub.subscribe(sink, 'long');
+
+    // A 32 KB structured JSON line stays completely intact.
+    const intactJson = JSON.stringify({
+      type: 'assistant',
+      message: { content: [{ type: 'tool_use', name: 'Write', input: { file_path: 'a.ts', content: 'a'.repeat(32 * 1024) } }] },
+    });
+    expect(Buffer.byteLength(intactJson, 'utf8')).toBeGreaterThan(16 * 1024);
+    expect(Buffer.byteLength(intactJson, 'utf8')).toBeLessThan(64 * 1024);
+    hub.append({ type: 'run.log', projectId: 'p', taskId: 't', runId: 'long', line: intactJson });
+    vi.advanceTimersByTime(100);
+    const first = JSON.parse(frames[0]!) as { lines: string[] };
+    expect(first.lines[0]).toBe(intactJson);
+    expect(() => JSON.parse(first.lines[0]!)).not.toThrow();
+
+    // A >64 KB line containing 4-byte emoji surrogate pairs keeps the prefix, fits <=64 KB, has no split surrogates, and adds a marker.
+    const oversized = `{"prefix":"keep-me","body":"${'😀'.repeat(20_000)}"}`;
+    hub.append({ type: 'run.log', projectId: 'p', taskId: 't', runId: 'long', line: oversized });
+    vi.advanceTimersByTime(100);
+    const second = JSON.parse(frames[1]!) as { lines: string[] };
+    const line = second.lines[0]!;
+    expect(line.startsWith('{"prefix":"keep-me","body":"')).toBe(true);
+    expect(line.endsWith(' ... [truncated]')).toBe(true);
+    expect(Buffer.byteLength(line, 'utf8')).toBeLessThanOrEqual(64 * 1024);
+    // Round-tripping through UTF-8 is lossless only when there are no lone surrogates.
+    expect(Buffer.from(line, 'utf8').toString('utf8')).toBe(line);
+
+    hub.unsubscribe(sink);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it('resets a subscriber if its retained run is evicted', () => {
@@ -46,7 +125,7 @@ describe('run output hub', () => {
     for (let i = 0; i < 100; i++) append(`other-${i}`, 'noise');
     append('first', 'new');
     vi.advanceTimersByTime(100);
-    expect(JSON.parse(frames[1]!)).toMatchObject({ reset: true, lines: ['new'] });
+    expect(JSON.parse(frames[1]!)).toMatchObject({ reset: true, startSeq: 0, lines: ['new'] });
     hub.unsubscribe(sink);
     expect(vi.getTimerCount()).toBe(0);
   });
@@ -73,13 +152,13 @@ describe('run output hub', () => {
     const heavyPayload = JSON.parse(lateFrames[0]!) as { runId: string; reset: boolean; lines: string[] };
     expect(heavyPayload.runId).toBe('heavy');
     expect(heavyPayload.reset).toBe(true);
-    const totalBytes = heavyPayload.lines.reduce((sum, l) => sum + Buffer.byteLength(l), 0);
+    const totalBytes = heavyPayload.lines.reduce((sum, l) => sum + Buffer.byteLength(l, 'utf8'), 0);
     expect(totalBytes).toBeLessThanOrEqual(64 * 1024);
     expect(heavyPayload.lines.at(-1)?.startsWith('11:')).toBe(true);
 
     vi.advanceTimersByTime(100);
     expect(lateFrames).toHaveLength(2);
-    expect(JSON.parse(lateFrames[1]!)).toMatchObject({ runId: 'other', reset: false, lines: ['pending-batch'] });
+    expect(JSON.parse(lateFrames[1]!)).toMatchObject({ runId: 'other', reset: true, startSeq: 0, lines: ['pending-batch'] });
 
     // A failing sink is unsubscribed and its timer released.
     hub.unsubscribe(lateSink);
