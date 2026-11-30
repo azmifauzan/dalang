@@ -1376,6 +1376,180 @@ describe('offline latency comparison', () => {
     expect(probeCount).toBe(probeFixtures.length);
   });
 
+  it('leaves affected metrics unavailable when legacy interactive recordings lack recorded event order or unambiguous timestamps', () => {
+    const groups = measureRecordings([
+      // 1. Legacy Antigravity session/load with an UNTIMED session/prompt and replayed history chunk at 10ms + new answer at 100ms.
+      {
+        provider: 'antigravity',
+        args: ['acp', '--stdio'],
+        path: 'ask',
+        surface: 'room',
+        stdinWrites: [
+          { atMs: 5, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { atMs: 12, data: '{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s1"}}\n' },
+          // Missing atMs on session/prompt: cannot separate 10ms history replay from 100ms fresh token.
+          { data: '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s1","prompt":[{"type":"text","text":"now"}]}}\n' },
+        ],
+        stdoutLines: [
+          '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}',
+          '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"old history"}}}}',
+          '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s1"}}',
+          '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"fresh token"}}}}',
+          '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}',
+        ],
+        stdoutTimesMs: [8, 10, 20, 100, 110],
+        firstStdoutMs: 8,
+        durationMs: 120,
+        exitCode: 0,
+      },
+      // 2. Legacy Antigravity session/load with UNAMBIGUOUS timestamps (10ms history < 35ms prompt < 100ms answer).
+      {
+        provider: 'antigravity',
+        args: ['acp', '--stdio'],
+        path: 'ask',
+        surface: 'web',
+        stdinWrites: [
+          { atMs: 5, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { atMs: 12, data: '{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s2"}}\n' },
+          { atMs: 35, data: '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s2","prompt":[{"type":"text","text":"now"}]}}\n' },
+        ],
+        stdoutLines: [
+          '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}',
+          '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"old history"}}}}',
+          '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s2"}}',
+          '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"fresh token"}}}}',
+          '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}',
+        ],
+        stdoutTimesMs: [8, 10, 20, 100, 110],
+        firstStdoutMs: 8,
+        durationMs: 120,
+        exitCode: 0,
+      },
+      // 3. Legacy Antigravity session/load with a timestamp TIE at 35ms (without events) -> first_token/first_answer unavailable.
+      {
+        provider: 'antigravity',
+        args: ['acp', '--stdio'],
+        path: 'quick',
+        surface: 'room',
+        stdinWrites: [
+          { atMs: 5, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { atMs: 12, data: '{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s3"}}\n' },
+          { atMs: 35, data: '{"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"s3","prompt":[{"type":"text","text":"now"}]}}\n' },
+        ],
+        stdoutLines: [
+          '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}',
+          '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s3"}}',
+          '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s3","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"tied chunk"}}}}',
+          '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s3","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"later chunk"}}}}',
+          '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}',
+        ],
+        stdoutTimesMs: [8, 20, 35, 100, 110],
+        firstStdoutMs: 8,
+        durationMs: 120,
+        exitCode: 0,
+      },
+      // 4. Legacy Codex app-server with untimed initialize and tied thread/start (without events) -> startup metrics unavailable.
+      {
+        provider: 'codex',
+        args: ['app-server'],
+        path: 'ask',
+        surface: 'room',
+        stdinWrites: [
+          { data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { atMs: 20, data: '{"jsonrpc":"2.0","id":2,"method":"thread/start","params":{}}\n' },
+          { atMs: 25, data: '{"jsonrpc":"2.0","id":3,"method":"turn/start","params":{}}\n' },
+        ],
+        stdoutLines: [
+          '{"jsonrpc":"2.0","id":1,"result":{}}',
+          '{"jsonrpc":"2.0","id":2,"result":{"thread":{"id":"t1"}}}',
+          '{"jsonrpc":"2.0","id":3,"result":{"turn":{"id":"turn1"}}}',
+          '{"jsonrpc":"2.0","method":"item/agentMessage/delta","params":{"delta":"ok"}}',
+          '{"jsonrpc":"2.0","method":"turn/completed","params":{"turn":{"status":"completed"}}}',
+        ],
+        stdoutTimesMs: [10, 20, 30, 50, 60],
+        firstStdoutMs: 10,
+        durationMs: 70,
+        exitCode: 0,
+      },
+      // 5. Legacy Antigravity session/load without a recorded session/prompt -> replayed history cannot be separated.
+      {
+        provider: 'antigravity',
+        args: ['acp', '--stdio'],
+        path: 'full',
+        surface: 'room',
+        stdinWrites: [
+          { atMs: 5, data: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n' },
+          { atMs: 12, data: '{"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"s4"}}\n' },
+        ],
+        stdoutLines: [
+          '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1}}',
+          '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s4","update":{"sessionUpdate":"agent_message_chunk","content":{"text":"old history"}}}}',
+          '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s4"}}',
+        ],
+        stdoutTimesMs: [8, 15, 20],
+        firstStdoutMs: 8,
+        durationMs: 30,
+        exitCode: 0,
+      },
+    ]);
+
+    const untimedPrompt = groups.find(
+      (g) => g.provider === 'antigravity' && g.path === 'ask' && g.surface === 'room',
+    )!;
+    expect(untimedPrompt).toMatchObject({
+      turn: 'resumed',
+      status: 'success',
+      first_output: { n: 1, p50_ms: 8 },
+      startup_initialize: { n: 1, p50_ms: 8 },
+      startup_ready: { n: 1, p50_ms: 20 },
+      first_token: { n: 0, p50_ms: null, max_ms: null },
+      first_answer: { n: 0, p50_ms: null, max_ms: null },
+      total: { n: 1, p50_ms: 120 },
+    });
+
+    const timedPrompt = groups.find(
+      (g) => g.provider === 'antigravity' && g.path === 'ask' && g.surface === 'web',
+    )!;
+    expect(timedPrompt).toMatchObject({
+      turn: 'resumed',
+      status: 'success',
+      startup_initialize: { n: 1, p50_ms: 8 },
+      startup_ready: { n: 1, p50_ms: 20 },
+      first_token: { n: 1, p50_ms: 100 },
+      first_answer: { n: 1, p50_ms: 100 },
+    });
+
+    const tiedPrompt = groups.find(
+      (g) => g.provider === 'antigravity' && g.path === 'quick' && g.surface === 'room',
+    )!;
+    expect(tiedPrompt).toMatchObject({
+      first_token: { n: 0, p50_ms: null, max_ms: null },
+      first_answer: { n: 0, p50_ms: null, max_ms: null },
+    });
+
+    const untimedStartup = groups.find((g) => g.provider === 'codex')!;
+    expect(untimedStartup).toMatchObject({
+      turn: 'first',
+      status: 'success',
+      startup_initialize: { n: 0, p50_ms: null, max_ms: null },
+      startup_ready: { n: 0, p50_ms: null, max_ms: null },
+      startup_signals: {},
+      first_token: { n: 1, p50_ms: 50 },
+      first_answer: { n: 1, p50_ms: 50 },
+    });
+
+    const missingPrompt = groups.find(
+      (g) => g.provider === 'antigravity' && g.path === 'full' && g.surface === 'room',
+    )!;
+    expect(missingPrompt).toMatchObject({
+      turn: 'resumed',
+      startup_initialize: { n: 1, p50_ms: 8 },
+      startup_ready: { n: 1, p50_ms: 20 },
+      first_token: { n: 0, p50_ms: null, max_ms: null },
+      first_answer: { n: 0, p50_ms: null, max_ms: null },
+    });
+  });
+
   it('handles empty directories and rejects missing or non-directory measure arguments cleanly', () => {
     const emptyReport = compareRecordings([], []);
     expect(emptyReport.baseline.coverage.total_files).toBe(0);

@@ -688,6 +688,17 @@ function isPlainRecord(value) {
   return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
 }
 
+function hasMonotonicOptionalTimestamps(values) {
+  let prev;
+  for (const t of values) {
+    if (t === undefined) continue;
+    if (!isFiniteNonNegativeNumber(t)) return false;
+    if (prev !== undefined && t < prev) return false;
+    prev = t;
+  }
+  return true;
+}
+
 function extractMeasurementStreams(recording) {
   if (Array.isArray(recording.events)) {
     const stdinFrames = [];
@@ -695,6 +706,7 @@ function extractMeasurementStreams(recording) {
     let buffer = '';
     let lastStdinAtMs;
     let lastStdinOrder = null;
+    let sawStdoutAfterPendingStdin = false;
 
     for (let i = 0; i < recording.events.length; i++) {
       const event = recording.events[i];
@@ -711,13 +723,20 @@ function extractMeasurementStreams(recording) {
             stdinFrames.push({ data: part, frame: parseFrame(part), atMs, order: i });
           }
         }
+        if (parts.length > 0 || buffer.trim().length === 0) {
+          sawStdoutAfterPendingStdin = false;
+        }
       } else if (event.direction === 'stdin_end') {
         const trailing = buffer.trim();
         buffer = '';
+        sawStdoutAfterPendingStdin = false;
         if (trailing.length > 0) {
           stdinFrames.push({ data: trailing, frame: parseFrame(trailing), atMs, order: i });
         }
       } else if (event.direction === 'stdout' && typeof event.data === 'string') {
+        if (buffer.trim().length > 0) {
+          sawStdoutAfterPendingStdin = true;
+        }
         outputs.push({ data: event.data, frame: parseFrame(event.data), atMs, order: i });
       }
     }
@@ -727,12 +746,12 @@ function extractMeasurementStreams(recording) {
       stdinFrames.push({
         data: trailing,
         frame: parseFrame(trailing),
-        atMs: lastStdinAtMs,
-        order: lastStdinOrder,
+        atMs: sawStdoutAfterPendingStdin ? undefined : lastStdinAtMs,
+        order: sawStdoutAfterPendingStdin ? null : lastStdinOrder,
       });
     }
 
-    return { stdinFrames, outputs };
+    return { stdinFrames, outputs, timestampsTrustworthy: true };
   }
 
   const rawWrites =
@@ -762,18 +781,32 @@ function extractMeasurementStreams(recording) {
     )
     .filter(Boolean);
 
-  return { stdinFrames, outputs };
+  const unterminatedStartMs = findUnterminatedTrailingStdinStartMs(rawWrites);
+  if (unterminatedStartMs !== null && stdinFrames.length > 0) {
+    const hasStdoutAtOrAfter = outputs.some((o) => o.atMs !== undefined && o.atMs >= unterminatedStartMs);
+    if (hasStdoutAtOrAfter) {
+      stdinFrames[stdinFrames.length - 1].atMs = undefined;
+    }
+  }
+
+  const timestampsTrustworthy =
+    hasMonotonicOptionalTimestamps(rawWrites.map((w) => (w && typeof w.data === 'string' ? w.atMs : undefined))) &&
+    hasMonotonicOptionalTimestamps(stdoutTimesMs);
+
+  return { stdinFrames, outputs, timestampsTrustworthy };
 }
 
-function isOutputAtOrAfterRequest(output, req) {
-  if (!req) return true;
+function compareOutputToRequest(output, req, timestampsTrustworthy) {
+  if (!req) return 'after';
   if (output.order !== null && req.order !== null) {
-    return output.order > req.order;
+    return output.order > req.order ? 'after' : 'before';
   }
-  if (output.atMs !== undefined && req.atMs !== undefined) {
-    return output.atMs >= req.atMs;
+  if (!timestampsTrustworthy || output.atMs === undefined || req.atMs === undefined) {
+    return 'ambiguous';
   }
-  return true;
+  if (output.atMs > req.atMs) return 'after';
+  if (output.atMs < req.atMs) return 'before';
+  return 'ambiguous';
 }
 
 function classifyTurn(recording, provider, stdinFrames) {
@@ -920,18 +953,23 @@ function isCompletedAnswerFrame(provider, frame) {
   return false;
 }
 
-function findMatchingRpcResponse(outputs, request) {
+function findMatchingRpcResponse(outputs, request, timestampsTrustworthy) {
   if (!request || !isPlainRecord(request.frame) || request.frame.id === undefined) return null;
-  return (
-    outputs.find(
-      (output) =>
-        isOutputAtOrAfterRequest(output, request) &&
-        isPlainRecord(output.frame) &&
-        output.frame.id === request.frame.id &&
-        output.frame.result !== undefined &&
-        (output.frame.error === undefined || output.frame.error === null),
-    ) ?? null
-  );
+  for (const output of outputs) {
+    if (
+      !isPlainRecord(output.frame) ||
+      output.frame.id !== request.frame.id ||
+      output.frame.result === undefined ||
+      (output.frame.error !== undefined && output.frame.error !== null)
+    ) {
+      continue;
+    }
+    const relation = compareOutputToRequest(output, request, timestampsTrustworthy);
+    if (relation === 'before') continue;
+    if (relation === 'ambiguous') return null;
+    return output;
+  }
+  return null;
 }
 
 function summarizeMetric(values) {
@@ -969,7 +1007,7 @@ export function summarizeRecordingSet(recordings) {
     const provider = normalizeAllowed(r.provider, KNOWN_PROVIDERS);
     const recPath = normalizeAllowed(r.path, KNOWN_PATHS);
     const surface = normalizeAllowed(r.surface, KNOWN_SURFACES);
-    const { stdinFrames, outputs } = extractMeasurementStreams(r);
+    const { stdinFrames, outputs, timestampsTrustworthy } = extractMeasurementStreams(r);
     const probe = !isTurnRecording(r);
     const protocolFailed = outputs.some((output) => isProtocolFailureFrame(output.frame));
     const status = probe
@@ -1020,29 +1058,55 @@ export function summarizeRecordingSet(recordings) {
     const promptSubmitRequest = promptSubmitMethod
       ? (stdinFrames.find((w) => isPlainRecord(w.frame) && w.frame.method === promptSubmitMethod) ?? null)
       : null;
+    const hasUnboundedAcpReplayRisk =
+      provider === 'antigravity' &&
+      !promptSubmitRequest &&
+      stdinFrames.some(
+        (w) =>
+          isPlainRecord(w.frame) &&
+          (w.frame.method === 'session/load' || w.frame.method === 'session/resume'),
+      );
 
-    let answerFound = false;
-    let tokenFound = false;
-    for (const output of outputs) {
-      if (!isOutputAtOrAfterRequest(output, promptSubmitRequest)) continue;
-      const isDelta = isTokenDeltaFrame(provider, output.frame);
-      const isCompleted = !isDelta && isCompletedAnswerFrame(provider, output.frame);
-      if (!answerFound && (isDelta || isCompleted)) {
-        group.first_answer.push(output.atMs);
-        answerFound = true;
+    if (!hasUnboundedAcpReplayRisk) {
+      let answerFound = false;
+      let tokenFound = false;
+      for (const output of outputs) {
+        const isDelta = isTokenDeltaFrame(provider, output.frame);
+        const isCompleted = !isDelta && isCompletedAnswerFrame(provider, output.frame);
+        if (!isDelta && !isCompleted) continue;
+
+        const relation = compareOutputToRequest(output, promptSubmitRequest, timestampsTrustworthy);
+        if (relation === 'before') continue;
+        if (relation === 'ambiguous') {
+          if (!answerFound && (isDelta || isCompleted)) {
+            group.first_answer.push(undefined);
+            answerFound = true;
+          }
+          if (!tokenFound && isDelta) {
+            group.first_token.push(undefined);
+            tokenFound = true;
+          }
+          if (answerFound && tokenFound) break;
+          continue;
+        }
+
+        if (!answerFound && (isDelta || isCompleted)) {
+          group.first_answer.push(output.atMs);
+          answerFound = true;
+        }
+        if (!tokenFound && isDelta) {
+          group.first_token.push(output.atMs);
+          tokenFound = true;
+        }
+        if (answerFound && tokenFound) break;
       }
-      if (!tokenFound && isDelta) {
-        group.first_token.push(output.atMs);
-        tokenFound = true;
-      }
-      if (answerFound && tokenFound) break;
     }
 
     const initRequest =
       stdinFrames.find(
         (w) => isPlainRecord(w.frame) && w.frame.method === 'initialize' && w.frame.id !== undefined,
       ) ?? null;
-    const initResponse = findMatchingRpcResponse(outputs, initRequest);
+    const initResponse = findMatchingRpcResponse(outputs, initRequest, timestampsTrustworthy);
     if (initResponse && isFiniteNonNegativeNumber(initResponse.atMs)) {
       group.startup_initialize.push(initResponse.atMs);
       group.startup_signals.initialize_response = (group.startup_signals.initialize_response ?? 0) + 1;
@@ -1056,7 +1120,7 @@ export function summarizeRecordingSet(recordings) {
           (SESSION_START_METHODS.has(w.frame.method) || SESSION_RESUME_METHODS.has(w.frame.method)) &&
           w.frame.id !== undefined,
       ) ?? null;
-    const sessionSetupResponse = findMatchingRpcResponse(outputs, sessionSetupRequest);
+    const sessionSetupResponse = findMatchingRpcResponse(outputs, sessionSetupRequest, timestampsTrustworthy);
     if (sessionSetupResponse && isFiniteNonNegativeNumber(sessionSetupResponse.atMs)) {
       group.startup_ready.push(sessionSetupResponse.atMs);
       group.startup_signals.session_response = (group.startup_signals.session_response ?? 0) + 1;
