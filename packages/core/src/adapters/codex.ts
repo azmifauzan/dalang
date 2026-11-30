@@ -506,6 +506,21 @@ export class CodexAdapter implements CliAdapter {
     const completion = new Promise<Record<string, unknown>>((resolve) => { complete = resolve; });
     const messages: string[] = [];
     let streamItemId: string | null = null;
+    const commandBuffers = new Map<string, string>();
+    const token = options.mcp?.bearerToken;
+    const emitCommandOutput = (itemId: string, delta: string, done = false) => {
+      const output = redactSecrets((commandBuffers.get(itemId) ?? '') + delta, secrets);
+      let held = 0;
+      if (!done && token && token.length >= 8) {
+        for (let length = Math.min(token.length - 1, output.length); length > 0; length--) {
+          if (output.endsWith(token.slice(0, length))) { held = length; break; }
+        }
+      }
+      const safe = held ? output.slice(0, -held) : output;
+      if (held) commandBuffers.set(itemId, output.slice(-held));
+      else commandBuffers.delete(itemId);
+      if (safe) options.onLogLine?.(redactSecrets(JSON.stringify({ type: 'item.command_output.delta', item_id: itemId, delta: safe }), secrets));
+    };
     let usage: TurnTokenUsage | undefined;
     let usageBefore: Record<string, number> | undefined;
     let lastProviderError = '';
@@ -528,8 +543,8 @@ export class CodexAdapter implements CliAdapter {
       }, (method, params) => {
         if (params.threadId !== sessionId) return;
         if (method === 'turn/started' && submitted) options.onTurnStarted?.();
-        if (method === 'item/commandExecution/outputDelta' && submitted && typeof params.delta === 'string') {
-          log({ type: 'item.command_output.delta', item_id: params.itemId, delta: params.delta });
+        if (method === 'item/commandExecution/outputDelta' && submitted && typeof params.itemId === 'string' && typeof params.delta === 'string') {
+          emitCommandOutput(params.itemId, params.delta);
           return;
         }
         if (method === 'error' && (!turnId || params.turnId === turnId)) {
@@ -559,6 +574,9 @@ export class CodexAdapter implements CliAdapter {
         }
         if (method === 'item/completed' || method === 'item/started') {
           const item = object(params.item);
+          if (method === 'item/completed' && item.type === 'commandExecution' && typeof item.id === 'string') {
+            emitCommandOutput(item.id, '', true);
+          }
           if (item.type === 'userMessage') return;
           if (method === 'item/completed' && item.type === 'agentMessage' && typeof item.text === 'string') {
             messages.push(redactSecrets(item.text, secrets));

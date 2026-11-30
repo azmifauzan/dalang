@@ -498,8 +498,10 @@ export class AntigravityAdapter implements CliAdapter {
         },
       }, (method, params) => {
         if (method !== 'session/update' || params.sessionId !== sessionId || !submitted) return;
-        options.onTurnStarted?.();
         const update = object(params.update);
+        if (['agent_message_chunk', 'agent_thought_chunk', 'tool_call', 'tool_call_update', 'plan'].includes(String(update.sessionUpdate))) {
+          options.onTurnStarted?.();
+        }
         const content = object(update.content);
         if (update.sessionUpdate === 'agent_message_chunk' && typeof content.text === 'string') {
           text += content.text;

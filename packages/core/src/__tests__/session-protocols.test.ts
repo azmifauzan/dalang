@@ -1,4 +1,6 @@
 import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { DALANG_VERSION } from '@dalang/shared';
@@ -140,6 +142,41 @@ it('reports a rejected Codex turn without signaling start', async () => {
   expect(result.stderr).toContain('Start rejected');
 });
 
+it('redacts split command secrets in live output and keeps deltas out of the turn log', async () => {
+  const token = 'secret-token-123';
+  const logs: string[] = [];
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dalang-delta-'));
+  const logFilePath = path.join(dir, 'turn.log');
+  const runner = protocolRunner('codex', 'app-server', ({ id, method }, emit) => {
+    if (method === 'initialize') emit({ id, result: {} });
+    if (method === 'thread/start') emit({ id, result: { thread: { id: 'thread-1' } } });
+    if (method === 'turn/start') {
+      emit({ id, result: { turn: { id: 'turn-1' } } });
+      for (const delta of ['before secret-', 'token-123 after sec']) {
+        emit({ method: 'item/commandExecution/outputDelta', params: { threadId: 'thread-1', itemId: 'cmd', delta } });
+      }
+      emit({ method: 'item/completed', params: { threadId: 'thread-1', item: {
+        id: 'cmd', type: 'commandExecution', aggregatedOutput: `before ${token} after sec`,
+      } } });
+      emit({ method: 'turn/completed', params: { threadId: 'thread-1', turn: { id: 'turn-1', status: 'completed' } } });
+    }
+  });
+  try {
+    await new CodexAdapter(runner).runTurn({ projectPath: process.cwd(), prompt: 'Start', logFilePath,
+      mcp: { url: 'http://localhost/mcp', bearerToken: token }, onLogLine: (line) => logs.push(line) });
+    const events = logs.map((line) => JSON.parse(line));
+    expect(events.filter((event) => event.type === 'item.command_output.delta').map((event) => event.delta).join(''))
+      .toBe('before [REDACTED] after sec');
+    expect(logs.join('')).not.toContain(token);
+    const stored = fs.readFileSync(logFilePath, 'utf8');
+    expect(stored).not.toContain(token);
+    expect(stored).not.toContain('item.command_output.delta');
+    expect(stored).toContain('[REDACTED]');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it('cancels an ACP prompt and keeps the Antigravity session available to resume', async () => {
   let starts = 0;
   let finish!: (message: unknown) => void;
@@ -197,6 +234,26 @@ it.each([
   expect(result.exitCode).toBe(exitCode);
 });
 
+it('does not signal ACP start for metadata or user echoes before a rejected prompt', async () => {
+  let starts = 0;
+  const runner = protocolRunner('agy', 'acp', ({ id, method }, emit) => {
+    if (method === 'initialize') emit({ id, result: { protocolVersion: 1 } });
+    if (method === 'session/new') emit({ id, result: { sessionId: 'agy-1', modes: {} } });
+    if (method === 'session/set_mode') emit({ id, result: {} });
+    if (method === 'session/prompt') {
+      for (const sessionUpdate of ['available_commands_update', 'current_mode_update', 'user_message_chunk']) {
+        emit({ method: 'session/update', params: { sessionId: 'agy-1', update: { sessionUpdate } } });
+      }
+      emit({ id, error: { code: -32000, message: 'quota rejected' } });
+    }
+  });
+  const result = await new AntigravityAdapter(runner, { antigravityKeyringAccess: () => false }).runTurn({
+    projectPath: process.cwd(), prompt: 'Start', onTurnStarted: () => { starts++; },
+  });
+  expect(starts).toBe(0);
+  expect(result).toMatchObject({ exitCode: 1, stderr: expect.stringContaining('quota rejected') });
+});
+
 it('steers and interrupts a Claude session over stream-json input', async () => {
   let starts = 0;
   const written: Record<string, any>[] = [];
@@ -240,6 +297,55 @@ it('steers and interrupts a Claude session over stream-json input', async () => 
   expect(written[0].message.content[0].text).toBe('Start');
   expect(written[1]).toMatchObject({ type: 'user', priority: 'now', message: { content: 'Keep the tests' } });
   expect(written[2]).toMatchObject({ type: 'control_request', request: { subtype: 'interrupt' } });
+});
+
+it.each(['codex', 'agy'] as const)('%s legacy fallback signals only its own start event', async (binary) => {
+  for (const succeeds of [false, true]) {
+    let starts = 0;
+    const resultFor = (exitCode: number) => ({ exitCode, stdout: '', stderr: succeeds ? '' : 'startup failed', timedOut: false, idleTimedOut: false });
+    const runner: CliRunner = {
+      supportsInteractiveStdin: true,
+      async which(name) { return name === binary ? binary : null; },
+      async run(_command, args, options) {
+        if (args[0] === 'app-server' || args[0] === 'acp') {
+          return new Promise<RunCommandResult>((resolve) => {
+            options.onSpawn?.({
+              writeStdin: (data) => {
+                const request = JSON.parse(data) as Request;
+                if (request.id !== undefined) options.onStdoutLine?.(JSON.stringify({ id: request.id, error: { code: -32601, message: 'unsupported' } }));
+              },
+              endStdin: () => resolve(resultFor(0)),
+              kill: () => resolve(resultFor(0)),
+            });
+          });
+        }
+        if (succeeds) {
+          const event = binary === 'codex' ? { type: 'turn.started' } : { type: 'init' };
+          options.onStdoutLine?.(JSON.stringify(event));
+          options.onStdoutLine?.(JSON.stringify(event));
+        }
+        return resultFor(succeeds ? 0 : 1);
+      },
+    };
+    const adapter = binary === 'codex' ? new CodexAdapter(runner) : new AntigravityAdapter(runner, { antigravityKeyringAccess: () => false });
+    const result = await adapter.runTurn({ projectPath: process.cwd(), prompt: 'Start', onTurnStarted: () => { starts++; } });
+    expect(starts).toBe(succeeds ? 1 : 0);
+    expect(result.exitCode).toBe(succeeds ? 0 : 1);
+    if (!succeeds) expect(result.stderr).toContain('startup failed');
+  }
+});
+
+it('reports Claude failure before initialization without signaling start', async () => {
+  let starts = 0;
+  const runner: CliRunner = {
+    async which(name) { return name === 'claude' ? 'claude' : null; },
+    async run() { return { exitCode: 1, stdout: '', stderr: 'startup failed', timedOut: false, idleTimedOut: false }; },
+  };
+  const result = await new ClaudeCodeAdapter(runner).runTurn({
+    projectPath: process.cwd(), prompt: 'Start', onTurnStarted: () => { starts++; },
+  });
+  expect(starts).toBe(0);
+  expect(result).toMatchObject({ exitCode: 1, stderr: 'startup failed' });
 });
 
 describe('R1 linear session protocol replay across all three providers', () => {
