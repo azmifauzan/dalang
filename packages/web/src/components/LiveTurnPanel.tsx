@@ -1,15 +1,44 @@
 import { useEffect, useState } from 'react';
-import type { ProviderId } from '@dalang/shared';
+import type { ProviderId, TaskRunDTO } from '@dalang/shared';
 import { ProviderIcon } from '../assets/providers/ProviderIcon.js';
 import { PROVIDER_LABELS } from '../assets/providers/names.js';
 import { useI18n } from '../i18n/index.js';
-import { displayLiveText, type LiveTurn } from '../lib/liveTurn.js';
+import { displayLiveText, EMPTY_LIVE_TURN, type LiveTurn } from '../lib/liveTurn.js';
 import { Markdown } from './Markdown.js';
 
 function formatStepDuration(ms?: number): string {
   if (ms === undefined || !Number.isFinite(ms)) return '';
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/** One live block per executor, fix, or reviewer run (U1). A run waiting for a slot is not working yet. */
+export function RunLivePanels({
+  runs,
+  turns,
+  logs,
+  projectPath,
+}: {
+  runs: TaskRunDTO[];
+  turns: Record<string, LiveTurn>;
+  logs: Record<string, string[]>;
+  projectPath: string;
+}) {
+  const { te } = useI18n();
+  return runs
+    .filter((run) => !run.slotWait)
+    .map((run) => (
+      <LiveTurnPanel
+        key={run.id}
+        provider={run.provider}
+        model={run.model}
+        roleLabel={`[${run.taskExternalId}] ${te(run.kind)} · ${run.profileName}`}
+        liveTurn={turns[run.id] ?? EMPTY_LIVE_TURN}
+        liveLogs={logs[run.id] ?? []}
+        projectPath={projectPath}
+        startedAt={Date.parse(run.startedAt)}
+      />
+    ));
 }
 
 /** What a running turn looks like to the user: who is working, for how long, phase, steps, progress, and streamed answer (U1, U2). */

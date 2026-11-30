@@ -19,6 +19,7 @@ import { ProjectStepper, type ProjectStepId } from './components/ProjectStepper.
 import { ProjectsView } from './components/ProjectsView.js';
 import { ProviderUsageBar } from './components/ProviderUsageBar.js';
 import { QuickSessionView } from './components/QuickSessionView.js';
+import { SessionContextPanel } from './components/SessionContextPanel.js';
 import { SessionHeader } from './components/SessionHeader.js';
 import { Sidebar, type ConfigTabId } from './components/Sidebar.js';
 import { EmptyPanel, ErrorPanel, LoadingPanel, ModalDialog } from './components/StateViews.js';
@@ -131,6 +132,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
   // The CLI picked in the chat composer, so the header names the one that will answer.
   const [chatProvider, setChatProvider] = useState<ProviderId | null>(null);
   const [runLogsByRunId, setRunLogsByRunId] = useState<Record<string, string[]>>({});
+  const [runTurnsByRunId, setRunTurnsByRunId] = useState<Record<string, LiveTurn>>({});
   const [liveActivityByProject, setLiveActivityByProject] = useState<
     Record<string, ActivityFeedItem[]>
   >({});
@@ -441,6 +443,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
       setLiveBySession({});
       setNewestLiveSessionId(null);
       setRunLogsByRunId({});
+      setRunTurnsByRunId({});
     };
 
     const reloadActiveState = () => {
@@ -571,14 +574,20 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
               });
             }
           } else if (msg.type === 'turn.progress' && msg.projectId === activeProjectId && msg.sessionId) {
-            if (msg.role === 'lead') {
+            const progress = msg as unknown as import('@dalang/shared').TurnProgressEventPayload;
+            if (msg.role !== 'lead' && msg.runId) {
+              setRunTurnsByRunId((prev) => ({
+                ...prev,
+                [msg.runId!]: applyTurnProgress(prev[msg.runId!] ?? EMPTY_LIVE_TURN, progress),
+              }));
+            } else if (msg.role === 'lead') {
               setLiveBySession((prev) => {
                 const current = prev[msg.sessionId!] ?? { logs: [], turn: EMPTY_LIVE_TURN };
                 return {
                   ...prev,
                   [msg.sessionId!]: {
                     ...current,
-                    turn: applyTurnProgress(current.turn, msg as unknown as import('@dalang/shared').TurnProgressEventPayload),
+                    turn: applyTurnProgress(current.turn, progress),
                   },
                 };
               });
@@ -627,6 +636,8 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
           } else if (msg.type === 'plan.updated' && msg.projectId) {
             qc.invalidateQueries({ queryKey: ['plan', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['session-detail', msg.projectId] });
+            qc.invalidateQueries({ queryKey: ['session-context', msg.projectId] });
+            qc.invalidateQueries({ queryKey: ['task-handoffs', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['execution', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['guard', msg.projectId] });
             qc.invalidateQueries({ queryKey: ['sessions', msg.projectId] });
@@ -671,6 +682,9 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
               pushActivity(msg.projectId, parsed);
             }
           } else if (msg.type === 'run.finished' && msg.projectId) {
+            if (msg.runId) {
+              setRunTurnsByRunId(({ [msg.runId!]: _finished, ...rest }) => rest);
+            }
             refreshUsageAfterRun();
             const meta = msg.runId ? runMetaByRunIdRef.current[msg.runId] : undefined;
             const ok = msg.status === 'completed';
@@ -1144,6 +1158,10 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
                 <ErrorPanel title={t('plan.actionFailed')} detail={quickError} />
               )}
 
+              {activeSession && (
+                <SessionContextPanel projectId={activeProject.id} sessionId={activeSession.id} />
+              )}
+
               {activeSession?.mode === 'auto' && (
                 <nav className="flex gap-2" aria-label={t('nav.projectStepsAria')}>
                   {(['discuss', 'work', 'review'] as const).map((step) => (
@@ -1154,7 +1172,8 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
                 </nav>
               )}
               {activeSession?.mode === 'auto' && projectStep === 'work' && (
-                <WorkView project={activeProject} sessionId={activeSession.id} liveLogsByRunId={runLogsByRunId}
+                <WorkView project={activeProject} sessionId={activeSession.id}
+                  liveLogsByRunId={runLogsByRunId} liveTurnsByRunId={runTurnsByRunId}
                   liveActivity={liveActivityByProject[activeProject.id] ?? []}
                   onGoToPlan={() => setProjectStep('discuss')} onGoToReview={() => setProjectStep('review')} />
               )}
@@ -1198,6 +1217,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
                   live={liveBySession[activeSession.id]}
                   onProviderChange={setChatProvider}
                   liveLogsByRunId={runLogsByRunId}
+                  liveTurnsByRunId={runTurnsByRunId}
                   onSessionUpdated={(sess) => {
                     upsertSessionCache(activeProject.id, sess);
                     setActiveSessionId(sess.id);
@@ -1268,6 +1288,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
                       project={activeProject}
                       sessionId={activeSession.id}
                       liveLogsByRunId={runLogsByRunId}
+                      liveTurnsByRunId={runTurnsByRunId}
                       liveActivity={liveActivityByProject[activeProject.id] ?? []}
                       onGoToPlan={() => setProjectStep('plan')}
                       onGoToReview={() => setProjectStep('review')}

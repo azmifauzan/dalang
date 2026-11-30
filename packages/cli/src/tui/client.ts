@@ -271,6 +271,61 @@ export class RoomApiClient {
     return res.brief;
   }
 
+  async updateBrief(
+    projectId: string,
+    version: number,
+    content: import('@dalang/shared').BriefContent,
+    sessionId: string,
+  ): Promise<BriefDTO> {
+    const res = await this.request<{ brief: BriefDTO }>(
+      `/api/projects/${encodeURIComponent(projectId)}/briefs/${version}?sessionId=${encodeURIComponent(sessionId)}`,
+      { method: 'PUT', body: JSON.stringify(content) },
+    );
+    return res.brief;
+  }
+
+  createTask(
+    projectId: string,
+    task: Partial<import('@dalang/shared').CreateTaskInput>,
+    sessionId: string,
+  ): Promise<{ task: import('@dalang/shared').TaskDTO }> {
+    return this.request(
+      `/api/projects/${encodeURIComponent(projectId)}/tasks?sessionId=${encodeURIComponent(sessionId)}`,
+      { method: 'POST', body: JSON.stringify(task) },
+    );
+  }
+
+  updateTask(
+    projectId: string,
+    taskId: string,
+    patch: import('@dalang/shared').UpdateTaskInput,
+    sessionId: string,
+  ): Promise<{ task: import('@dalang/shared').TaskDTO }> {
+    return this.request(
+      `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}?sessionId=${encodeURIComponent(sessionId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    );
+  }
+
+  deleteTask(projectId: string, taskId: string, sessionId: string): Promise<{ ok: boolean }> {
+    return this.request(
+      `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}?sessionId=${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async reorderTasks(
+    projectId: string,
+    updates: import('@dalang/shared').ReorderTasksInput['updates'],
+    sessionId: string,
+  ): Promise<PlanDTO> {
+    const res = await this.request<{ plan: PlanDTO }>(
+      `/api/projects/${encodeURIComponent(projectId)}/tasks/reorder?sessionId=${encodeURIComponent(sessionId)}`,
+      { method: 'POST', body: JSON.stringify({ updates }) },
+    );
+    return res.plan;
+  }
+
   async generatePlan(projectId: string, sessionId: string): Promise<PlanDTO> {
     const res = await this.request<{ plan: PlanDTO }>(
       `/api/projects/${encodeURIComponent(projectId)}/plan/generate?sessionId=${encodeURIComponent(sessionId)}`,
@@ -392,6 +447,37 @@ export class RoomApiClient {
       { method: 'POST', body: JSON.stringify(opts) },
     );
     return res.task;
+  }
+
+  async listSessionContext(
+    projectId: string,
+    sessionId: string,
+  ): Promise<import('@dalang/shared').SessionContextItemDTO[]> {
+    const res = await this.request<{ items: import('@dalang/shared').SessionContextItemDTO[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/context`,
+    );
+    return res.items;
+  }
+
+  deleteSessionContextItem(
+    projectId: string,
+    sessionId: string,
+    itemId: string,
+  ): Promise<{ ok: boolean }> {
+    return this.request(
+      `/api/projects/${encodeURIComponent(projectId)}/sessions/${encodeURIComponent(sessionId)}/context/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    );
+  }
+
+  async listTaskHandoffs(
+    projectId: string,
+    taskId: string,
+  ): Promise<import('@dalang/shared').TaskHandoffDTO[]> {
+    const res = await this.request<{ handoffs: import('@dalang/shared').TaskHandoffDTO[] }>(
+      `/api/projects/${encodeURIComponent(projectId)}/tasks/${encodeURIComponent(taskId)}/handoffs`,
+    );
+    return res.handoffs;
   }
 
   async getProvidersStatus(): Promise<ProviderStatus[]> {

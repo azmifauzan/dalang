@@ -13,7 +13,7 @@ import {
   type TaskResultContract,
   type UiLanguage,
 } from '@dalang/shared';
-import { enforceExecutorPromptLimit, formatResearchForReview } from './task-context.js';
+import { fitExecutorPrompt, formatResearchForReview } from './task-context.js';
 
 /**
  * Light review policy (PRD v0.15 P2):
@@ -311,8 +311,8 @@ export function buildFixPrompt(opts: {
         ? '- (no structured findings listed; check verify output below)'
         : '- (no structured findings listed; re-check every acceptance criterion)';
 
-  const verifySection = hasVerify
-    ? `Last verify command (${opts.task.verify}) exited with ${opts.review.verify_exit_code}:\n${opts.verifyOutput || '(no output)'}`
+  const verifyHeading = hasVerify
+    ? `Last verify command (${opts.task.verify}) exited with ${opts.review.verify_exit_code}:`
     : `No verify command is configured for this task; review failed against the acceptance criteria above.`;
 
   const scopeSection = isAnswer
@@ -325,12 +325,12 @@ export function buildFixPrompt(opts: {
       ? `Run "${opts.task.verify}" after fixing, then write the updated result JSON to "${opts.relResultPath}" matching:`
       : `Re-check every acceptance criterion after fixing, then write the updated result JSON to "${opts.relResultPath}" matching:`;
 
-  return enforceExecutorPromptLimit(
+  return fitExecutorPrompt(
     [
       `Review round ${opts.round} FAILED for task ${opts.task.externalId}: "${opts.task.title}". Fix the issues and re-check.`,
       opts.profile.rolePrompt ? `Role instructions: ${opts.profile.rolePrompt}` : '',
-      opts.handoffContext ?? '',
-      opts.sharedContext ?? '',
+      { text: opts.handoffContext ?? '', drop: 2 },
+      { text: opts.sharedContext ?? '', drop: 1 },
       ``,
       `Review findings to resolve:`,
       findingsText,
@@ -338,19 +338,15 @@ export function buildFixPrompt(opts: {
       opts.scopeWarnings.length > 0
         ? `Scope warnings (${isAnswer ? 'revert all edits to project files outside .dalang/' : 'revert or justify edits outside files_allowed'}):\n${opts.scopeWarnings.map((w) => `- ${w}`).join('\n')}\n`
         : '',
-      verifySection,
+      verifyHeading,
+      { text: hasVerify ? opts.verifyOutput || '(no output)' : '', drop: 3, keep: 'tail' },
       ``,
       scopeSection,
       ``,
       `Fix the cause of each finding, not only the example it names: the next review checks the same places again.`,
       `Include short "decisions" or "findings" in result.json for traps/conventions later tasks should know, and include "handoff" ({ what_done, what_left, why }) describing what you fixed and anything still left.`,
       selfReviewBlock(isAnswer),
-      ``,
-      finishLine,
-      JSON.stringify(jsonSchema, null, 2),
-      `Set "task_id" to "${opts.task.externalId}".`,
-    ]
-      .filter(Boolean)
-      .join('\n'),
+    ],
+    [finishLine, JSON.stringify(jsonSchema, null, 2), `Set "task_id" to "${opts.task.externalId}".`],
   );
 }

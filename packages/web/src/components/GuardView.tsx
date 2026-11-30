@@ -674,6 +674,58 @@ export function GuardView({ project, sessionId, onGoToWork }: GuardViewProps) {
                   )}
                 </div>
 
+                {selectedEntry.latestRun?.research && (
+                  <div
+                    data-testid="guard-research-card"
+                    className="mt-3 space-y-1.5 rounded-[6px] border border-border bg-muted/40 p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 font-semibold">
+                      <span>{t('research.title')}</span>
+                      {selectedEntry.latestRun.research.source === 'synthesized' && (
+                        <Badge>{t('research.synthesizedWarn')}</Badge>
+                      )}
+                    </div>
+                    <p>
+                      <span className="font-medium">{t('research.understanding')}: </span>
+                      {selectedEntry.latestRun.research.understanding}
+                    </p>
+                    {selectedEntry.latestRun.research.filesToChange.length > 0 && (
+                      <p className="font-mono-token text-[11px] text-muted-foreground">
+                        {t('research.files')}: {selectedEntry.latestRun.research.filesToChange.join(', ')}
+                      </p>
+                    )}
+                    {selectedEntry.latestRun.research.edgeCases.length > 0 && (
+                      <div>
+                        <span className="font-medium">{t('research.edgeCases')}:</span>
+                        <ul className="mt-0.5 list-disc pl-4">
+                          {selectedEntry.latestRun.research.edgeCases.map((ec, idx) => (
+                            <li key={idx}>{ec}</li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {selectedEntry.latestHandoff && (
+                  <div
+                    data-testid="guard-handoff-card"
+                    className="mt-3 space-y-1 rounded-[6px] border border-border bg-muted/40 p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center gap-2 font-semibold">
+                      <span>{t('handoff.title')}</span>
+                      <Badge>{selectedEntry.latestHandoff.trigger}</Badge>
+                      <span className="font-mono-token text-[11px] text-muted-foreground">
+                        {selectedEntry.latestHandoff.provider}
+                        {selectedEntry.latestHandoff.model ? ` · ${selectedEntry.latestHandoff.model}` : ''}
+                      </span>
+                    </div>
+                    <p><span className="font-medium">{t('handoff.done')}: </span>{selectedEntry.latestHandoff.whatDone}</p>
+                    <p><span className="font-medium">{t('handoff.left')}: </span>{selectedEntry.latestHandoff.whatLeft}</p>
+                    <p><span className="font-medium">{t('handoff.why')}: </span>{selectedEntry.latestHandoff.why}</p>
+                  </div>
+                )}
+
                 {!activeReview ? (
                   <p className="mt-4 text-sm text-muted-foreground">
                     {selectedEntry.task.status === 'reviewing'

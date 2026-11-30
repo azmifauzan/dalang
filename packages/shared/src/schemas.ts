@@ -1402,10 +1402,6 @@ const SANDBOX_ENV_PATTERNS: Array<[RegExp, string]> = [
     'The integration command tried to create a nested bubblewrap namespace inside DALANG\'s sandbox.',
   ],
   [
-    /Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces/i,
-    'The integration command tried to start Codex\'s nested bubblewrap sandbox inside DALANG\'s sandbox.',
-  ],
-  [
     /(?:unprivileged user namespaces|user_namespaces|CLONE_NEWUSER).*(?:disabled|denied|not permitted|permission)/i,
     'The host or sandbox blocked creating a user namespace needed by the integration command.',
   ],

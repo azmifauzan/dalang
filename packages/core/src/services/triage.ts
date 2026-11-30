@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   DALANG_VERSION,
+  type ProviderStatus,
   type TriageContextPreviewDTO,
   type TriageDoctorCheckDTO,
 } from '@dalang/shared';
@@ -18,6 +19,8 @@ export interface CollectTriageOptions {
   currentVersion?: string;
   secrets?: readonly (string | null | undefined)[];
   maxLogBytes?: number;
+  /** Agent CLI checks, as in `dalang doctor`. Left out when the caller has no registry. */
+  providerStatuses?: () => Promise<ProviderStatus[]>;
 }
 
 function readRedactedServerLogTail(
@@ -25,31 +28,23 @@ function readRedactedServerLogTail(
   secrets: readonly (string | null | undefined)[],
   maxBytes: number,
 ): string {
-  const candidates = [
-    path.join(dataDir, 'server.log'),
-    path.join(dataDir, 'daemon.log'),
-    path.join(dataDir, 'dalang.log'),
-  ];
-  const chunks: string[] = [];
-  for (const candidate of candidates) {
+  // The background server's log (cli/src/daemon.ts serverLogPath).
+  const logFile = path.join(dataDir, 'logs', 'server.log');
+  try {
+    const stat = fs.statSync(logFile);
+    const start = Math.max(0, stat.size - maxBytes);
+    const fd = fs.openSync(logFile, 'r');
     try {
-      if (!fs.existsSync(candidate) || !fs.statSync(candidate).isFile()) continue;
-      const stat = fs.statSync(candidate);
-      const start = Math.max(0, stat.size - maxBytes);
-      const fd = fs.openSync(candidate, 'r');
-      try {
-        const buf = Buffer.alloc(stat.size - start);
-        fs.readSync(fd, buf, 0, buf.length, start);
-        const text = stderrTail(buf.toString('utf8'), secrets);
-        if (text) chunks.push(`=== ${path.basename(candidate)} ===\n${text}`);
-      } finally {
-        fs.closeSync(fd);
-      }
-    } catch {
-      // Missing or unreadable log file must never block triage.
+      const buf = Buffer.alloc(stat.size - start);
+      fs.readSync(fd, buf, 0, buf.length, start);
+      return stderrTail(buf.toString('utf8'), secrets).slice(-maxBytes);
+    } finally {
+      fs.closeSync(fd);
     }
+  } catch {
+    // No log yet (a foreground server writes none) must never block triage.
+    return '';
   }
-  return chunks.join('\n\n').slice(-maxBytes);
 }
 
 function summarizeRecordingsDir(
@@ -135,6 +130,19 @@ export async function collectTriageContext(
     status: fs.existsSync(dataDir) ? 'pass' : 'warn',
     detail: fs.existsSync(dataDir) ? 'present' : 'not created yet',
   });
+
+  const statuses = (await opts.providerStatuses?.().catch(() => [])) ?? [];
+  for (const status of statuses) {
+    // No auth summary: it can carry the account's email, and this report may end up in a public issue.
+    doctorChecks.push({
+      id: `cli-${status.id}`,
+      label: status.displayName,
+      status: status.installed && status.loggedIn ? 'pass' : 'warn',
+      detail: !status.installed
+        ? 'not installed'
+        : `${status.version ?? 'installed'}, ${status.loggedIn ? 'logged in' : 'not logged in'}`,
+    });
+  }
 
   const serverLogTail = readRedactedServerLogTail(dataDir, secrets, maxLogBytes);
   const recordingSummary = summarizeRecordingsDir(

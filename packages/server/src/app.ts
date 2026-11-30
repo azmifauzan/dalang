@@ -669,6 +669,29 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     },
   );
 
+  // Shared session decisions and findings (v0.15.1 C1)
+  app.get<{ Params: { id: string; sessionId: string } }>(
+    '/api/projects/:id/sessions/:sessionId/context',
+    async (req) => {
+      return { items: leadService.listSessionContext(req.params.id, req.params.sessionId) };
+    },
+  );
+
+  app.delete<{ Params: { id: string; sessionId: string; itemId: string } }>(
+    '/api/projects/:id/sessions/:sessionId/context/:itemId',
+    async (req, reply) => {
+      const removed = leadService.removeSessionContextItem(
+        req.params.id,
+        req.params.sessionId,
+        req.params.itemId,
+      );
+      if (!removed) {
+        return reply.status(404).send({ error: `Context item not found: ${req.params.itemId}` });
+      }
+      return { ok: true };
+    },
+  );
+
   app.post<{ Params: { id: string } }>('/api/projects/:id/discuss/finish', async (req) => {
     const brief = await leadService.finishDiscussAndWriteBrief(req.params.id, readSessionId(req));
     return { brief };
@@ -864,6 +887,14 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     },
   );
 
+  // Structured handoff notes recorded when a task stops, fails, switches provider, or ends a fix round (v0.15.1 C3).
+  app.get<{ Params: { id: string; taskId: string } }>(
+    '/api/projects/:id/tasks/:taskId/handoffs',
+    async (req) => {
+      return { handoffs: executionService.listTaskHandoffs(req.params.id, req.params.taskId) };
+    },
+  );
+
   // A task asked for files outside its scope (R10): the user allows some of them and the task continues.
   app.post<{ Params: { id: string; taskId: string } }>(
     '/api/projects/:id/tasks/:taskId/allow-scope',
@@ -903,6 +934,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
       dataDir: getDbDataDir(conn.db) ?? undefined,
       runner: registry.getRunner(),
       currentVersion: DALANG_VERSION,
+      providerStatuses: () => registry.checkAllStatuses(),
     });
     return { preview };
   });
@@ -913,6 +945,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
       dataDir: getDbDataDir(conn.db) ?? undefined,
       runner: registry.getRunner(),
       currentVersion: DALANG_VERSION,
+      providerStatuses: () => registry.checkAllStatuses(),
     });
     const prompt = buildTriagePrompt(preview, body.note);
     const res = await leadService.sendChatMessage(req.params.id, {

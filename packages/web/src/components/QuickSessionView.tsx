@@ -25,6 +25,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { RunLivePanels } from './LiveTurnPanel.js';
+import type { LiveTurn } from '../lib/liveTurn.js';
 
 function diffLineClasses(line: string): string {
   if (line.startsWith('@@')) {
@@ -45,6 +47,7 @@ export interface QuickSessionViewProps {
   /** What the CLI is doing for this chat, kept by the page so it survives switching chats. */
   live: LiveSessionState | undefined;
   liveLogsByRunId: Record<string, string[]>;
+  liveTurnsByRunId: Record<string, LiveTurn>;
   /** Reports the CLI chosen in the composer so the page header can name it. */
   onProviderChange: (provider: ProviderId) => void;
   onSessionUpdated: (session: SessionSummaryDTO) => void;
@@ -56,6 +59,7 @@ export function QuickSessionView({
   session,
   live,
   liveLogsByRunId,
+  liveTurnsByRunId,
   onProviderChange,
   onSessionUpdated,
   onPromoteToFull,
@@ -215,7 +219,6 @@ export function QuickSessionView({
   const guardEntry = guardQuery.data?.guard.tasks.find((e) => e.task.id === quickTask?.id) ?? null;
   const activeRun = execution?.activeRuns?.find((run) => run.taskId === quickTask?.id) ?? execution?.activeRun ?? null;
   const lastCoderRun = execution?.runs.find((run) => run.kind !== 'review' && run.taskId === quickTask?.id);
-  const liveRunLines = activeRun ? (liveLogsByRunId[activeRun.id] ?? []) : [];
   const otherWorkingTitle =
     project.workingSessionId && project.workingSessionId !== session.id
       ? project.workingSessionTitle ?? t('sessions.workingDotLabel')
@@ -512,24 +515,13 @@ export function QuickSessionView({
                 </div>
               )}
 
-              {/* Live output while running/reviewing */}
-              {(quickTask.status === 'running' || quickTask.status === 'reviewing') &&
-                liveRunLines.length > 0 && (
-                  <div>
-                    <div className="text-xs font-medium" style={{ color: 'var(--text-secondary)' }}>
-                      {t('sessions.quick.liveLogs')}
-                    </div>
-                    <pre
-                      className="mt-1 max-h-40 overflow-y-auto rounded-[6px] border p-3 font-mono-token text-xs"
-                      style={{
-                        backgroundColor: 'var(--bg-well)',
-                        borderColor: 'var(--border-subtle)',
-                      }}
-                    >
-                      {liveRunLines.slice(-15).join('\n')}
-                    </pre>
-                  </div>
-                )}
+              {/* Live work while running/reviewing */}
+              <RunLivePanels
+                runs={(execution?.activeRuns ?? []).filter((run) => run.taskId === quickTask.id)}
+                turns={liveTurnsByRunId}
+                logs={liveLogsByRunId}
+                projectPath={project.path}
+              />
 
               {/* Review summary + Diff + Approve & merge / Reject */}
               {guardEntry?.latestReview && (

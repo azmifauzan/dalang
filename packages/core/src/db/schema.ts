@@ -423,6 +423,8 @@ export const sessionContextItems = sqliteTable('session_context_items', {
   rationale: text('rationale'),
   filesJson: text('files_json').notNull().default('[]'),
   createdAt: text('created_at').notNull(),
+  /** Set when the user removes the item; the row stays so the same note is not stored again. */
+  removedAt: text('removed_at'),
 });
 
 export const taskHandoffs = sqliteTable('task_handoffs', {

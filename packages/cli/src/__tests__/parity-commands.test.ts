@@ -106,6 +106,81 @@ describe('Room & Web parity commands (R5b / R5d)', () => {
         projects: [{ projectId: 'proj-1', projectName: 'demo', totalRuns: 4, completedRuns: 3, failedRuns: 1, fallbackRuns: 0, totalTokens: 1500, estimatedCostUsd: 0.05, totalDurationMs: 12_000 }],
         recentEvents: [],
       })),
+      listSessionContext: vi.fn(async () => [
+        {
+          id: 'ctx-12345678',
+          projectId: 'proj-1',
+          sessionId: 'sess-1',
+          taskId: 't-1',
+          taskExternalId: 'T-001',
+          runId: 'r-1',
+          kind: 'decision' as const,
+          summary: 'Use WAL mode for SQLite',
+          rationale: 'Prevents SQLITE_BUSY under parallel worktrees',
+          files: ['src/db.ts'],
+          createdAt: '2026-11-27T00:00:00Z',
+        },
+      ]),
+      deleteSessionContextItem: vi.fn(async () => ({ ok: true })),
+      getExecutionState: vi.fn(async () => ({
+        projectId: 'proj-1',
+        sessionId: 'sess-1',
+        planStatus: 'approved' as const,
+        activeRun: null,
+        activeRuns: [],
+        queueRunning: false,
+        sandboxReady: true,
+        sandboxEngine: 'bwrap' as const,
+        platform: 'linux',
+        providerStates: [],
+        runs: [],
+        dispatchPreviews: [
+          {
+            taskId: 't-1',
+            externalId: 'T-001',
+            title: 'Cache refactor',
+            milestone: 'M1',
+            role: 'engineer' as const,
+            complexity: 'medium' as const,
+            status: 'stopped' as const,
+            parentTaskId: null,
+            delegatedByRunId: null,
+            delegationDepth: 0,
+            dependsOn: [],
+            wave: 0,
+            overlappingTasks: [],
+            blockedByOverlapWith: null,
+            dependenciesSatisfied: true,
+            eligible: true,
+            blockedReason: null,
+            resolvedProfileId: 'p-exec',
+            resolvedProfileName: 'executor-light',
+            resolvedProvider: 'codex' as const,
+            resolvedModel: 'gpt-5-codex',
+            fallback: null,
+            selectionSource: 'default' as const,
+            selectionNote: null,
+            quotaReroutedReason: null,
+          },
+        ],
+      })),
+      listTaskHandoffs: vi.fn(async () => [
+        {
+          id: 'h-1',
+          projectId: 'proj-1',
+          sessionId: 'sess-1',
+          taskId: 't-1',
+          runId: 'r-1',
+          trigger: 'stopped' as const,
+          provider: 'codex' as const,
+          model: 'gpt-5-codex',
+          whatDone: 'Added cache interface',
+          whatLeft: 'Wire eviction timer',
+          why: 'Stopped by user',
+          changedFiles: ['src/cache.ts'],
+          createdAt: '2026-11-27T00:00:00Z',
+        },
+      ]),
     };
 
     const ctx: ParityCommandContext = {
@@ -180,5 +255,99 @@ describe('Room & Web parity commands (R5b / R5d)', () => {
     expect(await handleParitySlashCommand(parseSlashCommand('/stats 7')!, ctx)).toBe(true);
     expect(client.getUsageStatistics).toHaveBeenCalledWith({ days: 7 });
     expect(notices.flat().join('\n')).toContain('Usage statistics (30d)');
+
+    // v0.15.1 C1 + C3 room commands: /context, /context remove, /work handoffs
+    expect(await handleParitySlashCommand(parseSlashCommand('/context')!, ctx)).toBe(true);
+    expect(notices.flat().join('\n')).toContain('Use WAL mode for SQLite');
+
+    expect(await handleParitySlashCommand(parseSlashCommand('/context remove 1')!, ctx)).toBe(true);
+    expect(client.deleteSessionContextItem).toHaveBeenCalledWith('proj-1', 'sess-1', 'ctx-12345678');
+
+    expect(await handleParitySlashCommand(parseSlashCommand('/work handoffs T-001')!, ctx)).toBe(true);
+    expect(notices.flat().join('\n')).toContain('Wire eviction timer');
+  });
+});
+
+describe('/brief and /plan edit the same drafts as the web Agree and List pages', () => {
+  const task = (externalId: string, position: number) => ({
+    id: `id-${externalId}`,
+    externalId,
+    title: `Task ${externalId}`,
+    position,
+    milestone: 'M2',
+    complexity: 'low',
+    status: 'draft',
+  });
+  const content = {
+    version: 1,
+    title: 'Auth',
+    summary: 'Add auth',
+    scope: ['api'],
+    features: ['login'],
+    stack: ['node'],
+    constraints: [],
+    out_of_scope: [],
+    assumptions: [],
+  };
+
+  it('sends each edit to the API with the user spacing and list separators', async () => {
+    const client = {
+      updateBrief: vi.fn(async () => ({})),
+      createTask: vi.fn(async () => ({ task: { externalId: 'T-003', title: 'Add logout' } })),
+      updateTask: vi.fn(async () => ({})),
+      reorderTasks: vi.fn(async () => ({})),
+      deleteTask: vi.fn(async () => ({ ok: true })),
+    };
+    const notices: string[] = [];
+    const confirmations: Array<{ label: string; run: () => Promise<void> }> = [];
+    const ctx = {
+      client,
+      activeProjectId: 'p',
+      activeSessionId: 's',
+      detail: {
+        briefs: [{ version: 1, status: 'draft', content }],
+        plan: { version: 1, status: 'draft', tasks: [task('T-001', 0), task('T-002', 1)] },
+      },
+      pushNotice: (text: string | string[]) => notices.push(...[text].flat()),
+      setPendingConfirmation: (action: (typeof confirmations)[number]) => confirmations.push(action),
+      refreshSessionState: vi.fn(async () => undefined),
+    } as unknown as ParityCommandContext;
+    const run = (line: string) => handleParitySlashCommand(parseSlashCommand(line)!, ctx);
+
+    await run('/brief set summary Add auth  and logout');
+    expect(client.updateBrief).toHaveBeenLastCalledWith('p', 1, { ...content, summary: 'Add auth  and logout' }, 's');
+    await run('/brief set scope api; web');
+    expect(client.updateBrief).toHaveBeenLastCalledWith('p', 1, { ...content, scope: ['api', 'web'] }, 's');
+
+    await run('/plan add Add logout | End the session | Returns 204; Clears the cookie | src/auth.ts, src/api.ts');
+    expect(client.createTask).toHaveBeenCalledWith(
+      'p',
+      {
+        title: 'Add logout',
+        goal: 'End the session',
+        milestone: 'M2',
+        acceptanceCriteria: ['Returns 204', 'Clears the cookie'],
+        filesAllowed: ['src/auth.ts', 'src/api.ts'],
+      },
+      's',
+    );
+    await run('/plan set t-001 criteria One; Two');
+    expect(client.updateTask).toHaveBeenLastCalledWith('p', 'id-T-001', { acceptanceCriteria: ['One', 'Two'] }, 's');
+    await run('/plan set T-001 verify none');
+    expect(client.updateTask).toHaveBeenLastCalledWith('p', 'id-T-001', { verify: null }, 's');
+    await run('/plan move T-002 1');
+    expect(client.reorderTasks).toHaveBeenCalledWith(
+      'p',
+      [{ id: 'id-T-002', position: 0 }, { id: 'id-T-001', position: 1 }],
+      's',
+    );
+
+    await run('/plan delete T-002');
+    expect(client.deleteTask).not.toHaveBeenCalled();
+    await confirmations[0].run();
+    expect(client.deleteTask).toHaveBeenCalledWith('p', 'id-T-002', 's');
+
+    await run('/plan set T-001 nonsense x');
+    expect(notices.at(-1)).toContain('Usage: /plan set');
   });
 });

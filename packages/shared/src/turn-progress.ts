@@ -164,6 +164,19 @@ export function parseTurnLogSignal(rawLine: string): ParsedTurnSignal | null {
     }
   }
 
+  // Claude tool results close the step their tool_use opened. The frame does not repeat the tool's
+  // name, so the empty label tells clients to keep the one they already have.
+  if (ev.type === 'user' && isObj(ev.message) && Array.isArray(ev.message.content)) {
+    for (let i = ev.message.content.length - 1; i >= 0; i--) {
+      const block = ev.message.content[i];
+      if (!isObj(block) || block.type !== 'tool_result' || typeof block.tool_use_id !== 'string') continue;
+      return {
+        phase: 'working',
+        step: { id: block.tool_use_id, kind: 'other', label: '', status: block.is_error === true ? 'failed' : 'completed' },
+      };
+    }
+  }
+
   // Codex thread.started
   if (ev.type === 'thread.started') {
     return { phase: 'working' };

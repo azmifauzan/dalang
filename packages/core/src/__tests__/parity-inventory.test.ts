@@ -4,6 +4,7 @@ import {
   PARITY_INVENTORY,
   type ParityCategory,
 } from '../testing/parity-inventory.js';
+import { PARITY_SCENARIOS } from '../testing/parity-scenarios.js';
 
 describe('Room & Web parity inventory (PRD v0.15 R5)', () => {
   it('has unique IDs, zero unclosed gaps, and covers every required category', () => {
@@ -48,6 +49,12 @@ describe('Room & Web parity inventory (PRD v0.15 R5)', () => {
     for (const cat of requiredCategories) {
       expect(categories.has(cat), `missing parity category: ${cat}`).toBe(true);
     }
+  });
+
+  it('only names shared scenarios that both suites really run', () => {
+    const shared = new Set(PARITY_SCENARIOS.map((s) => s.id));
+    const unknown = PARITY_INVENTORY.flatMap((i) => (i.scenarioId && !shared.has(i.scenarioId) ? [i.scenarioId] : []));
+    expect(unknown).toEqual([]);
   });
 
   it('allows ONLY the three PRD-approved web-only exceptions (R5c)', () => {

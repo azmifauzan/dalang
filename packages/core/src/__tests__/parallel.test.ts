@@ -393,9 +393,10 @@ describe('Phase 0.4 parallel execution, worktrees, provider pool, quota fallback
           return { exitCode: 0, stdout: '', stderr: '', timedOut: false, idleTimedOut: false };
         }
         const extId = match[2];
-        const invokedProvider = joined.includes('codex')
+        const cmdHead = `${cmd} ${args.filter((a) => !a.includes('/result.json')).join(' ')}`;
+        const invokedProvider = cmdHead.includes('codex')
           ? 'codex'
-          : joined.includes('agy')
+          : cmdHead.includes('agy')
             ? 'antigravity'
             : 'claude';
         providerLog.push({ extId, cmd: invokedProvider });

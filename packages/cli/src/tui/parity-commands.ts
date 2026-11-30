@@ -10,6 +10,7 @@ import type {
   SessionSummaryDTO,
   TaskComplexity,
   TaskRole,
+  UpdateTaskInput,
 } from '@dalang/shared';
 import type { RoomApiClient } from './client.js';
 import type { ParsedSlashCommand } from './commands.js';
@@ -55,6 +56,199 @@ function formatDurationMs(ms: number | null | undefined): string {
 function findProfile(profiles: AgentProfileDTO[], ref: string): AgentProfileDTO | undefined {
   const lower = ref.toLowerCase();
   return profiles.find((p) => p.id === ref || p.name.toLowerCase() === lower);
+}
+
+const BRIEF_TEXT_FIELDS = ['title', 'summary'] as const;
+const BRIEF_LIST_FIELDS = ['scope', 'features', 'stack', 'constraints', 'out_of_scope', 'assumptions'] as const;
+
+const splitList = (value: string, separator: ';' | ','): string[] =>
+  value.split(separator).map((v) => v.trim()).filter(Boolean);
+
+/** The words after the first `skip` ones, with the user's own spacing kept. */
+const restOfArgs = (rawArgs: string, skip: number): string =>
+  rawArgs.replace(new RegExp(`^(?:\\S+\\s*){${skip}}`), '').trim();
+
+async function handleBriefCommand(
+  cmd: ParsedSlashCommand,
+  ctx: ParityCommandContext,
+  pid: string,
+  sid: string,
+): Promise<void> {
+  const { client, pushNotice } = ctx;
+  const brief = ctx.detail?.briefs[0];
+  if (!brief) {
+    pushNotice('This session has no brief yet. Run /finish to write one.', { isError: true });
+    return;
+  }
+  const sub = cmd.args[0]?.toLowerCase() ?? 'show';
+  if (sub === 'show') {
+    pushNotice(
+      [
+        `Brief v${brief.version} (${brief.status}): ${brief.content.title}`,
+        `  summary: ${brief.content.summary}`,
+        ...BRIEF_LIST_FIELDS.flatMap((field) => [
+          `  ${field}:${brief.content[field].length === 0 ? ' (none)' : ''}`,
+          ...brief.content[field].map((item) => `    - ${item}`),
+        ]),
+        'Edit a draft with /brief set <field> <value>; separate list items with ";".',
+      ],
+      { badge: 'BRIEF' },
+    );
+    return;
+  }
+  const field = cmd.args[1]?.toLowerCase() ?? '';
+  const value = restOfArgs(cmd.rawArgs, 2);
+  const isText = (BRIEF_TEXT_FIELDS as readonly string[]).includes(field);
+  const isList = (BRIEF_LIST_FIELDS as readonly string[]).includes(field);
+  if (sub !== 'set' || !value || (!isText && !isList)) {
+    pushNotice(
+      `Usage: /brief set <${[...BRIEF_TEXT_FIELDS, ...BRIEF_LIST_FIELDS].join('|')}> <value>`,
+      { isError: true },
+    );
+    return;
+  }
+  await client.updateBrief(
+    pid,
+    brief.version,
+    { ...brief.content, [field]: isList ? splitList(value, ';') : value },
+    sid,
+  );
+  await ctx.refreshSessionState(pid, sid);
+  pushNotice(`Updated ${field} in brief v${brief.version}.`, { badge: 'BRIEF' });
+}
+
+/** Room names for the task fields the web task form edits, and how each value is read. */
+const PLAN_FIELDS: Record<string, (value: string) => UpdateTaskInput> = {
+  title: (v) => ({ title: v }),
+  milestone: (v) => ({ milestone: v }),
+  goal: (v) => ({ goal: v }),
+  role: (v) => ({ role: v as UpdateTaskInput['role'] }),
+  complexity: (v) => ({ complexity: v as UpdateTaskInput['complexity'] }),
+  output: (v) => ({ output: v as UpdateTaskInput['output'] }),
+  status: (v) => ({ status: v as UpdateTaskInput['status'], needsSplit: v === 'needs_split' }),
+  verify: (v) => ({ verify: v === 'none' ? null : v }),
+  criteria: (v) => ({ acceptanceCriteria: splitList(v, ';') }),
+  files: (v) => ({ filesAllowed: v === 'none' ? [] : splitList(v, ',') }),
+  reference: (v) => ({ filesReference: v === 'none' ? [] : splitList(v, ',') }),
+  depends: (v) => ({ dependsOn: v === 'none' ? [] : splitList(v, ',') }),
+  profile: (v) => ({ profileOverride: v === 'none' ? null : v }),
+};
+
+async function handlePlanCommand(
+  cmd: ParsedSlashCommand,
+  ctx: ParityCommandContext,
+  pid: string,
+  sid: string,
+): Promise<void> {
+  const { client, pushNotice, setPendingConfirmation } = ctx;
+  const plan = ctx.detail?.plan;
+  if (!plan) {
+    pushNotice('This session has no plan yet.', { isError: true });
+    return;
+  }
+  const sub = cmd.args[0]?.toLowerCase() ?? 'list';
+  const ordered = [...plan.tasks].sort((a, b) => a.position - b.position);
+  const find = (ref?: string) =>
+    ordered.find((t) => t.id === ref || t.externalId.toLowerCase() === ref?.toLowerCase());
+  const done = async (text: string) => {
+    await ctx.refreshSessionState(pid, sid);
+    pushNotice(text, { badge: 'PLAN' });
+  };
+
+  if (sub === 'list') {
+    pushNotice(
+      [
+        `Plan v${plan.version} (${plan.status}), ${ordered.length} task(s):`,
+        ...ordered.map((t, i) => `  ${i + 1}. [${t.externalId}] ${t.status} · ${t.title} (${t.complexity})`),
+      ],
+      { badge: 'PLAN' },
+    );
+    return;
+  }
+
+  if (sub === 'add') {
+    const [title, goal, criteria, files] = restOfArgs(cmd.rawArgs, 1).split('|').map((v) => v.trim());
+    if (!title || !goal || !criteria) {
+      pushNotice('Usage: /plan add <title> | <goal> | <criterion; criterion> [| <file, file>]', { isError: true });
+      return;
+    }
+    const { task } = await client.createTask(
+      pid,
+      {
+        title,
+        goal,
+        milestone: ordered.at(-1)?.milestone ?? 'M1',
+        acceptanceCriteria: splitList(criteria, ';'),
+        filesAllowed: files ? splitList(files, ',') : [],
+      },
+      sid,
+    );
+    await done(`Added [${task.externalId}] ${task.title}.`);
+    return;
+  }
+
+  const task = find(cmd.args[1]);
+  if (!task) {
+    pushNotice(`Task not found: ${cmd.args[1] ?? '(missing id)'}. Run /plan list.`, { isError: true });
+    return;
+  }
+
+  if (sub === 'show') {
+    pushNotice(
+      [
+        `[${task.externalId}] ${task.title} (${task.status})`,
+        `  milestone: ${task.milestone} · role: ${task.role} · complexity: ${task.complexity} · output: ${task.output}`,
+        `  goal: ${task.goal}`,
+        `  criteria: ${task.acceptanceCriteria.join('; ')}`,
+        `  files: ${task.filesAllowed.join(', ') || 'none'}`,
+        `  reference: ${task.filesReference.join(', ') || 'none'}`,
+        `  depends: ${task.dependsOn?.join(', ') || 'none'}`,
+        `  verify: ${task.verify ?? 'none'}`,
+        `  profile: ${task.profileOverride ?? 'by routing rules'}`,
+      ],
+      { badge: 'PLAN' },
+    );
+    return;
+  }
+
+  if (sub === 'set') {
+    const field = cmd.args[2]?.toLowerCase() ?? '';
+    const value = restOfArgs(cmd.rawArgs, 3);
+    const toPatch = PLAN_FIELDS[field];
+    if (!toPatch || !value) {
+      pushNotice(`Usage: /plan set <id> <${Object.keys(PLAN_FIELDS).join('|')}> <value>`, { isError: true });
+      return;
+    }
+    await client.updateTask(pid, task.id, toPatch(value), sid);
+    await done(`Updated ${field} of [${task.externalId}].`);
+    return;
+  }
+
+  if (sub === 'move') {
+    const position = Number(cmd.args[2]);
+    if (!Number.isInteger(position) || position < 1 || position > ordered.length) {
+      pushNotice(`Usage: /plan move <id> <1-${ordered.length}>`, { isError: true });
+      return;
+    }
+    const moved = ordered.filter((t) => t.id !== task.id);
+    moved.splice(position - 1, 0, task);
+    await client.reorderTasks(pid, moved.map((t, i) => ({ id: t.id, position: i })), sid);
+    await done(`Moved [${task.externalId}] to position ${position}.`);
+    return;
+  }
+
+  if (sub === 'delete') {
+    setPendingConfirmation({
+      label: `delete [${task.externalId}] "${task.title}" from the draft plan`,
+      run: async () => {
+        await client.deleteTask(pid, task.id, sid);
+        await done(`Deleted [${task.externalId}].`);
+      },
+    });
+    return;
+  }
+
+  pushNotice('Usage: /plan [list|show|add|set|move|delete]', { isError: true });
 }
 
 /**
@@ -938,6 +1132,67 @@ export async function handleParitySlashCommand(
     }
   }
 
+  // ─── /brief and /plan (R5: the same drafts the web Agree and List pages edit) ───
+  if (cmd.name === 'brief' || cmd.name === 'plan') {
+    if (!ctx.activeProjectId || !ctx.activeSessionId) {
+      pushNotice('No active session. Send a message or /resume a session first.', { isError: true });
+      return true;
+    }
+    if (cmd.name === 'brief') await handleBriefCommand(cmd, ctx, ctx.activeProjectId, ctx.activeSessionId);
+    else await handlePlanCommand(cmd, ctx, ctx.activeProjectId, ctx.activeSessionId);
+    return true;
+  }
+
+  // ─── /context (v0.15.1 C1: shared session decisions & findings) ───────────
+  if (cmd.name === 'context') {
+    if (!ctx.activeProjectId || !ctx.activeSessionId) {
+      pushNotice('No active session. Send a message or /resume a session first.', { isError: true });
+      return true;
+    }
+    const pid = ctx.activeProjectId;
+    const sid = ctx.activeSessionId;
+    const sub = cmd.args[0]?.toLowerCase();
+    const items = await client.listSessionContext(pid, sid);
+
+    if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
+      const ref = cmd.args[1];
+      if (!ref) {
+        pushNotice('Usage: /context remove <number|id>', { isError: true });
+        return true;
+      }
+      const num = /^\d+$/.test(ref) ? Number(ref) : NaN;
+      const target = Number.isInteger(num) && num >= 1 && num <= items.length
+        ? items[num - 1]
+        : items.find((i) => i.id === ref || i.id.startsWith(ref));
+      if (!target) {
+        pushNotice(`Context item not found: ${ref}. Run /context to see numbered items.`, { isError: true });
+        return true;
+      }
+      await client.deleteSessionContextItem(pid, sid, target.id);
+      await ctx.refreshSessionState(pid, sid);
+      pushNotice(`Removed ${target.kind}: "${target.summary}".`, { badge: 'CONTEXT' });
+      return true;
+    }
+
+    if (items.length === 0) {
+      pushNotice('No shared decisions or findings recorded in this session yet.', { badge: 'CONTEXT' });
+      return true;
+    }
+    const lines = [
+      `Shared session decisions & findings (${items.length}). Remove one with /context remove <n|id>:`,
+      ...items.flatMap((item, idx) => {
+        const tag = item.kind === 'decision' ? 'DECISION' : 'FINDING';
+        const src = item.taskExternalId ? `[${item.taskExternalId}] ` : '';
+        const out = [`  ${idx + 1}. [${tag}] ${src}${item.summary} (${item.id.slice(0, 8)})`];
+        if (item.rationale) out.push(`     why: ${item.rationale}`);
+        if (item.files.length > 0) out.push(`     files: ${item.files.join(', ')}`);
+        return out;
+      }),
+    ];
+    pushNotice(lines, { badge: 'CONTEXT' });
+    return true;
+  }
+
   // ─── /work ────────────────────────────────────────────────────────────────
   if (cmd.name === 'work') {
     if (!ctx.activeProjectId) {
@@ -964,8 +1219,9 @@ export async function handleParitySlashCommand(
         `Work status (${execState.queueRunning ? 'queue running' : 'idle'} · ${execState.activeRuns.length} active run(s)):`,
         ...(previews.length === 0
           ? ['  No tasks in the current plan.']
-          : previews.map((t) => {
+          : previews.flatMap((t) => {
               const run = execState.runs.find((r) => r.taskId === t.taskId);
+              const planTask = planTasks.find((pt) => pt.id === t.taskId);
               const timingStr = run?.durationMs !== null && run?.durationMs !== undefined ? ` · ${formatDurationMs(run.durationMs)}` : '';
               const splitParts: string[] = [];
               if (run?.timing) {
@@ -977,8 +1233,40 @@ export async function handleParitySlashCommand(
               }
               const splitStr = splitParts.length > 0 ? ` [${splitParts.join(', ')}]` : '';
               const slotStr = run?.slotWait ? ` · waiting for slot (${run.slotWait.activeCount}/${run.slotWait.limit})` : '';
-              return `  [${t.externalId}] ${t.status} · ${t.title} (${t.complexity}, ${t.resolvedProfileName})${timingStr}${splitStr}${slotStr}`;
+              const out = [`  [${t.externalId}] ${t.status} · ${t.title} (${t.complexity}, ${t.resolvedProfileName})${timingStr}${splitStr}${slotStr}`];
+              if (run?.research) {
+                const warn = run.research.source === 'synthesized' ? ' [synthesized]' : '';
+                out.push(`      research${warn}: ${run.research.understanding.slice(0, 120)}`);
+              }
+              if (planTask?.latestHandoff) {
+                out.push(`      handoff [${planTask.latestHandoff.trigger}]: left=${planTask.latestHandoff.whatLeft.slice(0, 100)}`);
+              }
+              return out;
             })),
+      ];
+      pushNotice(lines, { badge: 'WORK' });
+      return true;
+    }
+
+    if (sub === 'handoffs' || sub === 'handoff') {
+      const task = resolveTask(cmd.args[1]);
+      if (!task) {
+        pushNotice(`Task not found: ${cmd.args[1] ?? '(missing taskId)'}. Usage: /work handoffs <taskId>`, { isError: true });
+        return true;
+      }
+      const handoffs = await client.listTaskHandoffs(pid, task.id);
+      if (handoffs.length === 0) {
+        pushNotice(`No handoff notes recorded for [${task.externalId}].`, { badge: 'WORK' });
+        return true;
+      }
+      const lines = [
+        `Handoff notes for [${task.externalId}] (${handoffs.length}):`,
+        ...handoffs.flatMap((h, idx) => [
+          `  ${idx + 1}. [${h.trigger}] ${h.provider}${h.model ? ` · ${h.model}` : ''}`,
+          `     Done: ${h.whatDone}`,
+          `     Left: ${h.whatLeft}`,
+          `     Why: ${h.why}`,
+        ]),
       ];
       pushNotice(lines, { badge: 'WORK' });
       return true;

@@ -24,17 +24,8 @@ export function turnRunner(
   secrets?: readonly (string | null | undefined)[],
   engine?: string,
 ): CliRunner {
-  // B1's original host restriction remains unknown from the available stderr.
-  const patterns: Record<typeof provider, Array<[RegExp, string]>> = {
-    codex: [
-      [
-        /^Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces(?=\r?$)/im,
-        'Codex cannot create a user namespace. Check whether user namespace restrictions or AppArmor policy are responsible.',
-      ],
-    ],
-    claude: [],
-    antigravity: [],
-  };
+  // Codex's "needs access to create user namespaces" line is not listed: it is a startup warning that
+  // appears whenever Codex runs inside another sandbox, also in turns that finish normally.
   const common: Array<[RegExp, string]> = [
     [
       /^bwrap:.*(?:No permissions to create a new namespace|Operation not permitted.*namespace)/im,
@@ -59,7 +50,7 @@ export function turnRunner(
         rejectFatal = reject;
       });
       const check = (value: string) => {
-        const match = [...patterns[provider], ...common].find(([pattern]) => pattern.test(value));
+        const match = common.find(([pattern]) => pattern.test(value));
         if (match && !fatal) {
           fatal = `${match[1]}\nStderr: ${stderrTail(value, secrets)}`;
           controls?.kill();

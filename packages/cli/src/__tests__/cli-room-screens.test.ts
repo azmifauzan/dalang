@@ -604,6 +604,34 @@ describe('room screens (Ink, stub server)', () => {
     expect(stopCalls).toEqual([{ projectId: 'p1', opts: {} }]);
   });
 
+  it('opens /config while the Lead answers, and refuses a message with a reason, keeping the draft (U4, B16)', async () => {
+    const sentWhileBusy: unknown[] = [];
+    const { client } = roomClient({
+      sendChatMessage: (_projectId: string, body: unknown) => {
+        sentWhileBusy.push(body);
+        return new Promise(() => {});
+      },
+    });
+
+    const ui = mountRoom(client);
+    await ui.waitFor('Lead Claude');
+    await ui.press('hello lead', '\r');
+    await ui.waitFor('Waiting for a response');
+
+    let mark = ui.mark();
+    await ui.press('/config', '\r');
+    await ui.waitFor('Provider limits refresh', mark);
+    mark = ui.mark();
+    await ui.press('\x1b');
+    await ui.waitFor('@profile tag/steer', mark);
+
+    mark = ui.mark();
+    await ui.press('second question', '\r');
+    await ui.waitFor('Your draft was kept', mark);
+    await ui.waitFor('second question', mark);
+    expect(sentWhileBusy).toHaveLength(1);
+  });
+
   it('checks updates, installs DALANG update with restart notice, and updates connected CLIs via /update', async () => {
     let updateClisCalls = 0;
     const dalangCalls: Array<{ checkOnly?: boolean }> = [];

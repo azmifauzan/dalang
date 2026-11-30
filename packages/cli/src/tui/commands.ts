@@ -24,7 +24,10 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { name: 'routing', usage: '/routing [list|add|edit|move|delete]', description: 'Manage task routing rules and priority order' },
   { name: 'automation', usage: '/automation [list|add|enable|disable|trigger|rotate|runs|delete]', description: 'Manage scheduled and webhook automations' },
   { name: 'tokens', usage: '/tokens [list|create|revoke|delete]', description: 'Manage outside-agent MCP access tokens' },
-  { name: 'work', usage: '/work [status|run <id>|retry <id>|assign <id> <profile>|rollback <runId>|push-pr <id>]', description: 'Inspect tasks/runs and run, retry, assign, rollback, or push PR' },
+  { name: 'brief', usage: '/brief [show|set <field> <value>]', description: 'Read or edit the draft brief before you approve it' },
+  { name: 'plan', usage: '/plan [list|show <id>|add <title> | <goal> | <criteria; ...> [| <files, ...>]|set <id> <field> <value>|move <id> <position>|delete <id>]', description: 'Read or edit the draft plan before you approve it' },
+  { name: 'work', usage: '/work [status|run <id>|retry <id>|assign <id> <profile>|rollback <runId>|push-pr <id>|handoffs <id>]', description: 'Inspect tasks/runs/research/handoffs and run, retry, assign, rollback, or push PR' },
+  { name: 'context', usage: '/context [list|remove <n|id>]', description: 'View or remove shared decisions and findings for this session' },
   { name: 'history', usage: '/history [sessions|runs|log <runId>]', description: 'Browse past sessions/runs or open a run log in $PAGER' },
   { name: 'stats', usage: '/stats [days]', description: 'Show usage statistics (runs, tokens, cost, timing)' },
   { name: 'statistics', usage: '/statistics [days]', description: 'Alias for /stats' },
@@ -94,6 +97,9 @@ export function isBusySafeCommand(input: string): boolean {
     return true;
   }
   if (parsed.name === 'session' && (!sub || sub === 'list')) return true;
+  if (parsed.name === 'context' && (!sub || sub === 'list')) return true;
+  if (parsed.name === 'brief' && (!sub || sub === 'show')) return true;
+  if (parsed.name === 'plan' && (!sub || sub === 'list' || sub === 'show')) return true;
   if (parsed.name === 'providers' && (!sub || sub === 'status')) return true;
   if (parsed.name === 'profile' && (!sub || sub === 'list' || sub === 'show')) return true;
   if (parsed.name === 'routing' && (!sub || sub === 'list')) return true;

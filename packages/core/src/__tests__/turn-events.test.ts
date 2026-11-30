@@ -52,3 +52,18 @@ describe('turn progress events (U1, B8)', () => {
     expect(verify?.step).toMatchObject({ id: 'verify', status: 'failed', exitCode: 1 });
   });
 });
+
+describe('Claude tool results close their step', () => {
+  it('marks the matching tool_use step completed or failed, so durations and the finished list work', () => {
+    const result = (isError: boolean) =>
+      parseTurnLogSignal(
+        JSON.stringify({
+          type: 'user',
+          message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: 'x', is_error: isError }] },
+        }),
+      )?.step;
+    expect(result(false)).toMatchObject({ id: 'toolu_1', status: 'completed', label: '' });
+    expect(result(true)).toMatchObject({ id: 'toolu_1', status: 'failed' });
+    expect(parseTurnLogSignal(JSON.stringify({ type: 'user', message: { content: 'plain follow-up' } }))).toBeNull();
+  });
+});

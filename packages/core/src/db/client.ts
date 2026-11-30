@@ -1424,7 +1424,8 @@ export function openDatabase(dbFilePath: string = getDbPath()): DbConnection {
       summary TEXT NOT NULL,
       rationale TEXT,
       files_json TEXT NOT NULL DEFAULT '[]',
-      created_at TEXT NOT NULL
+      created_at TEXT NOT NULL,
+      removed_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_session_context_session
       ON session_context_items(session_id, created_at);
@@ -1447,6 +1448,7 @@ export function openDatabase(dbFilePath: string = getDbPath()): DbConnection {
     CREATE INDEX IF NOT EXISTS idx_task_handoffs_task
       ON task_handoffs(task_id, created_at);
   `);
+  addColumnIfMissing(sqlite, 'session_context_items', 'removed_at', 'TEXT');
   sqlite.exec(`
     CREATE UNIQUE INDEX IF NOT EXISTS idx_task_repos_task_repo ON task_repos(task_id, repo_path);
     CREATE UNIQUE INDEX IF NOT EXISTS idx_run_repo_checkpoints_run_repo ON run_repo_checkpoints(run_id, repo_path);

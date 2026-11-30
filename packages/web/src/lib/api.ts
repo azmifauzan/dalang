@@ -243,6 +243,19 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(body),
     }),
+  listSessionContext: (projectId: string, sessionId: string) =>
+    request<{ items: import('@dalang/shared').SessionContextItemDTO[] }>(
+      `/api/projects/${projectId}/sessions/${sessionId}/context`,
+    ),
+  deleteSessionContextItem: (projectId: string, sessionId: string, itemId: string) =>
+    request<{ ok: boolean }>(
+      `/api/projects/${projectId}/sessions/${sessionId}/context/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    ),
+  listTaskHandoffs: (projectId: string, taskId: string) =>
+    request<{ handoffs: import('@dalang/shared').TaskHandoffDTO[] }>(
+      `/api/projects/${projectId}/tasks/${encodeURIComponent(taskId)}/handoffs`,
+    ),
   getTriagePreview: () =>
     request<{ preview: import('@dalang/shared').TriageContextPreviewDTO }>('/api/triage/preview'),
   startTriage: (

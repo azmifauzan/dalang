@@ -30,12 +30,16 @@ export const EMPTY_LIVE_TURN: LiveTurn = {
 function upsertStep(steps: TurnStepDTO[], incoming: TurnStepDTO): TurnStepDTO[] {
   const idx = steps.findIndex((s) => s.id === incoming.id);
   if (idx === -1) {
+    // A result for a step that was never seen (the page opened mid-run) has nothing to show.
+    if (!incoming.label) return steps;
     return [...steps.slice(-24), incoming];
   }
   const prev = steps[idx];
   const merged: TurnStepDTO = {
     ...prev,
     ...incoming,
+    label: incoming.label || prev.label,
+    kind: incoming.label ? incoming.kind : prev.kind,
     target: incoming.target ?? prev.target,
     startedAt: prev.startedAt,
     durationMs:

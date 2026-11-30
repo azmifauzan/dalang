@@ -23,8 +23,10 @@ describe('local triage diagnostics (F6)', () => {
     const dataDir = makeTempDir('dalang-triage-data-');
     const repoDir = makeTempDir('dalang-triage-repo-');
     const recDir = makeTempDir('dalang-triage-rec-');
+    // Where the background server writes its log (cli/src/daemon.ts serverLogPath).
+    fs.mkdirSync(path.join(dataDir, 'logs'));
     fs.writeFileSync(
-      path.join(dataDir, 'server.log'),
+      path.join(dataDir, 'logs', 'server.log'),
       'boot ok\nAuthorization: Bearer top-secret-token-999\nsk-live-secret-123456\nerror: sample failure\n',
       'utf8',
     );
@@ -42,7 +44,8 @@ describe('local triage diagnostics (F6)', () => {
         return `/usr/bin/${bin}`;
       },
       async run(_cmd, args, opts): Promise<RunCommandResult> {
-        promptsSeen.push(args.join(' '));
+        // Status probes (version, login) send no prompt and use no quota.
+        if (args.join(' ').includes('Local DALANG triage session')) promptsSeen.push(args.join(' '));
         const line = JSON.stringify({
           type: 'result',
           session_id: 'triage-s1',
@@ -76,7 +79,9 @@ describe('local triage diagnostics (F6)', () => {
       };
       expect(preview.version).toBeTruthy();
       expect(preview.os).toBeTruthy();
-      expect(preview.doctorChecks.map((c) => c.id)).toContain('node');
+      expect(preview.doctorChecks.map((c) => c.id)).toEqual(
+        expect.arrayContaining(['node', 'cli-claude-code', 'cli-codex', 'cli-antigravity']),
+      );
       expect(preview.serverLogTail).toContain('[REDACTED]');
       expect(preview.serverLogTail).not.toContain('top-secret-token-999');
       expect(preview.serverLogTail).not.toContain('sk-live-secret-123456');

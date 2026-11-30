@@ -10,7 +10,6 @@ const runner = new NodeCliRunner();
 
 describe('fatal stderr (R2, B1)', () => {
   it.each([
-    ['codex', "Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces", 'Codex cannot create'],
     ['codex', 'bwrap: No permissions to create a new namespace', 'Bubblewrap cannot create'],
     ['codex', 'bwrap: Unknown option --bad', 'origin is unconfirmed'],
   ] as const)('stops %s promptly for %s', async (provider, line, hint) => {
@@ -18,6 +17,26 @@ describe('fatal stderr (R2, B1)', () => {
     const script = `console.error(${JSON.stringify(line)}); setInterval(() => {}, 1000)`;
     await expect(turnRunner(runner, provider).run(process.execPath, ['-e', script], { cwd, timeoutMs: 5000 })).rejects.toThrow(hint);
     expect(Date.now() - start).toBeLessThan(3000);
+  });
+
+  // Codex prints this at startup inside DALANG's sandbox and then works: DALANG runs it with its own
+  // sandbox off. The second form is the line as Codex 0.172.0 writes it, timestamp and colours included.
+  const warning = "Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces.";
+  it.each([
+    ['bare', warning],
+    ['as printed', `\x1b[2m2026-11-30T01:47:42.115344Z\x1b[0m \x1b[31mERROR\x1b[0m \x1b[2mcodex_app_server\x1b[0m\x1b[2m:\x1b[0m ${warning}`],
+  ])('does not stop a Codex turn for its namespace warning (%s)', async (_form, line) => {
+    const script = `console.error(${JSON.stringify(line)}); setTimeout(() => console.log('ok'), 100)`;
+    const result = await turnRunner(runner, 'codex').run(process.execPath, ['-e', script], { cwd, timeoutMs: 5000 });
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout).toContain('ok');
+  });
+
+  it('still shows that warning when a Codex turn hangs (B1)', async () => {
+    const script = `console.error(${JSON.stringify(warning)}); setInterval(() => {}, 1000)`;
+    await expect(turnRunner(runner, 'codex').run(process.execPath, ['-e', script], { cwd, timeoutMs: 300 })).rejects.toThrow(
+      /timed out.*\nStderr: Codex's Linux sandbox/,
+    );
   });
 
   it.each([
@@ -44,7 +63,7 @@ describe('fatal stderr (R2, B1)', () => {
   });
 
   it('does not append stderr twice to an RPC fatal error', async () => {
-    const script = `process.stderr.write("Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces\\r\\n"); setInterval(() => {}, 1000)`;
+    const script = `process.stderr.write('bwrap: No permissions to create a new namespace\\r\\n'); setInterval(() => {}, 1000)`;
     const error = await withSessionRpc(turnRunner(runner, 'codex'), process.execPath, ['-e', script], { cwd }, () => {}, async (rpc) => rpc.request('initialize')).then(() => { throw new Error('Expected fatal stderr'); }, (e: Error) => e);
     expect(error.message.match(/Stderr:/g)).toHaveLength(1);
   });
@@ -57,8 +76,8 @@ describe('fatal stderr (R2, B1)', () => {
   });
 
   it('detects a fatal pattern split across chunks without a newline', async () => {
-    const script = `process.stderr.write("Codex's Linux sandbox uses bubblewrap "); setTimeout(() => process.stderr.write('and needs access to create user namespaces'), 20); setInterval(() => {}, 1000)`;
-    await expect(turnRunner(runner, 'codex').run(process.execPath, ['-e', script], { cwd, timeoutMs: 3000 })).rejects.toThrow('Codex cannot create');
+    const script = `process.stderr.write('bwrap: No permissions to '); setTimeout(() => process.stderr.write('create a new namespace'), 20); setInterval(() => {}, 1000)`;
+    await expect(turnRunner(runner, 'codex').run(process.execPath, ['-e', script], { cwd, timeoutMs: 3000 })).rejects.toThrow('Bubblewrap cannot create');
   });
 
   it('includes a bounded redacted tail on timeout and exit', async () => {
@@ -77,11 +96,11 @@ describe('fatal stderr (R2, B1)', () => {
       which: async () => 'fake',
       run: async (_command, _args, options) => {
         options.onSpawn?.({ writeStdin() {}, endStdin() {}, kill() {} });
-        options.onStderrLine?.("Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces");
+        options.onStderrLine?.('bwrap: No permissions to create a new namespace');
         return new Promise(() => {});
       },
     };
-    await expect(withSessionRpc(turnRunner(fake, 'codex'), 'fake', [], { cwd }, () => {}, async (rpc) => rpc.request('initialize'))).rejects.toThrow('Codex cannot create');
+    await expect(withSessionRpc(turnRunner(fake, 'codex'), 'fake', [], { cwd }, () => {}, async (rpc) => rpc.request('initialize'))).rejects.toThrow('Bubblewrap cannot create');
   });
 });
 

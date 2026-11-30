@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import path from 'node:path';
+import { and, desc, eq, inArray, isNull } from 'drizzle-orm';
 import {
   TaskResearchContractSchema,
   type ContextNoteInput,
@@ -183,9 +184,9 @@ export function recordSessionContextFromResult(
   opts: {
     projectId: string;
     sessionId: string;
-    taskId: string;
-    taskExternalId: string;
-    runId: string;
+    taskId: string | null;
+    taskExternalId: string | null;
+    runId: string | null;
     result: TaskResultContract;
     changedFiles: readonly string[];
   },
@@ -232,6 +233,7 @@ export function recordSessionContextFromResult(
       rationale: entry.rationale,
       filesJson: JSON.stringify(entry.files),
       createdAt,
+      removedAt: null,
     };
     db.insert(sessionContextItems).values(row).run();
     inserted.push(toSessionContextDTO(row));
@@ -244,23 +246,32 @@ export function listSessionContextItems(db: DalangDb, sessionId: string): Sessio
   const rows = db
     .select()
     .from(sessionContextItems)
-    .where(eq(sessionContextItems.sessionId, sessionId))
+    .where(and(eq(sessionContextItems.sessionId, sessionId), isNull(sessionContextItems.removedAt)))
     .orderBy(desc(sessionContextItems.createdAt))
     .all();
   return rows.map(toSessionContextDTO);
 }
 
+/** Hides the item but keeps the row, so a later run that reports the same note does not bring it back. */
 export function deleteSessionContextItem(db: DalangDb, sessionId: string, itemId: string): boolean {
-  const existing = db
-    .select({ id: sessionContextItems.id })
-    .from(sessionContextItems)
-    .where(and(eq(sessionContextItems.sessionId, sessionId), eq(sessionContextItems.id, itemId)))
-    .get();
-  if (!existing) return false;
-  db.delete(sessionContextItems)
-    .where(and(eq(sessionContextItems.sessionId, sessionId), eq(sessionContextItems.id, itemId)))
+  const result = db
+    .update(sessionContextItems)
+    .set({ removedAt: new Date().toISOString() })
+    .where(
+      and(
+        eq(sessionContextItems.sessionId, sessionId),
+        eq(sessionContextItems.id, itemId),
+        isNull(sessionContextItems.removedAt),
+      ),
+    )
     .run();
-  return true;
+  return result.changes > 0;
+}
+
+/** A task's decisions and handoffs describe its work, so they go when that work is thrown away. */
+export function discardTaskContext(db: DalangDb, taskId: string): void {
+  db.delete(sessionContextItems).where(eq(sessionContextItems.taskId, taskId)).run();
+  db.delete(taskHandoffs).where(eq(taskHandoffs.taskId, taskId)).run();
 }
 
 export function selectRelevantSessionContext(
@@ -352,6 +363,22 @@ export function buildPreEditResearchInstruction(relResearchPath: string, isAnswe
   ].join('\n');
 }
 
+/**
+ * Why a note does not count as written before the edits, or null when it does.
+ * Compares modification times, so a file edited again after the note still passes.
+ */
+function researchOrderWarning(worktreePath: string, noteAbsPath: string, changedFiles: readonly string[]): string | null {
+  const noteTime = fs.statSync(noteAbsPath).mtimeMs;
+  const editTimes = changedFiles
+    .filter((f) => !f.startsWith('.dalang/'))
+    .flatMap((f) => {
+      const stat = fs.statSync(path.join(worktreePath, f), { throwIfNoEntry: false });
+      return stat ? [stat.mtimeMs] : [];
+    });
+  if (editTimes.length === 0 || noteTime <= Math.max(...editTimes)) return null;
+  return 'The research note was written after the last edit, not before editing.';
+}
+
 export function extractOrSynthesizeTaskResearch(opts: {
   worktreePath: string;
   absResearchPath: string;
@@ -374,7 +401,7 @@ export function extractOrSynthesizeTaskResearch(opts: {
             edgeCases: parsed.data.edge_cases,
             recordedAt: now,
             source: 'executor',
-            warning: null,
+            warning: researchOrderWarning(opts.worktreePath, opts.absResearchPath, opts.changedFiles),
           };
         }
       }
@@ -391,7 +418,7 @@ export function extractOrSynthesizeTaskResearch(opts: {
       edgeCases: opts.result.research.edge_cases,
       recordedAt: now,
       source: 'executor',
-      warning: null,
+      warning: 'The executor reported this research with its result, so it may not be from before editing.',
     };
   }
 
@@ -440,7 +467,11 @@ export function formatResearchForReview(
 ): string {
   if (!research) return '';
   const lines = [
-    `Executor pre-edit research (${research.source === 'executor' ? 'written before editing' : 'synthesized — executor skipped research.json'}):`,
+    research.source === 'synthesized'
+      ? 'Executor research (synthesized from its result summary):'
+      : research.warning
+        ? 'Executor research:'
+        : 'Executor pre-edit research (written before editing):',
     `Understanding: ${research.understanding}`,
     research.filesToChange.length > 0 ? `Planned files: ${research.filesToChange.join(', ')}` : '',
     research.edgeCases.length > 0
@@ -488,7 +519,9 @@ export function recordTaskHandoff(
     opts.result?.summary?.trim() ||
     (files.length > 0
       ? `Partial edits on ${files.slice(0, 6).join(', ')}${files.length > 6 ? ` (+${files.length - 6} more)` : ''}.`
-      : 'No completed file edits recorded before the run ended.');
+      : opts.changedFiles
+        ? 'No completed file edits recorded before the run ended.'
+        : 'Not recorded; inspect the worktree before editing.');
 
   const findingLines = (opts.openFindings ?? [])
     .slice(0, 5)
@@ -608,22 +641,50 @@ export function formatHandoffsForPrompt(
 
 // ─── Stated Executor Prompt Size Limit Enforcement ───────────────────────────
 
+/** A prompt section that may shrink. Lower `drop` shrinks first; `keep` says which end survives. */
+export interface OptionalPromptBlock {
+  text: string;
+  drop: number;
+  keep?: 'head' | 'tail';
+}
+
+const TRIMMED_MARKER = '[trimmed to fit the prompt limit]';
+const MIN_BLOCK_CHARS = 400;
+
+function shrinkBlock(block: OptionalPromptBlock, budget: number): string {
+  const room = budget - TRIMMED_MARKER.length - 1;
+  return block.keep === 'tail'
+    ? `${TRIMMED_MARKER}\n${block.text.slice(block.text.length - room)}`
+    : `${block.text.slice(0, room)}\n${TRIMMED_MARKER}`;
+}
+
 /**
- * Guarantees every executor prompt stays strictly within `maxChars` while
- * preserving the opening task framing and the closing JSON schema / task_id footer.
+ * Builds an executor prompt of at most `maxChars`. Optional blocks shrink first. If the required
+ * text alone is still too long, its middle is cut; `footer` (result schema and closing
+ * instructions) is never cut.
  */
-export function enforceExecutorPromptLimit(
-  prompt: string,
+export function fitExecutorPrompt(
+  parts: ReadonlyArray<string | OptionalPromptBlock>,
+  footer: readonly string[] = [],
   maxChars: number = EXECUTOR_PROMPT_MAX_CHARS,
 ): string {
-  if (prompt.length <= maxChars) return prompt;
-  const marker = `\n\n... [prompt middle truncated to stay within ${maxChars} char limit] ...\n\n`;
-  if (maxChars <= marker.length + 64) {
-    return prompt.slice(0, maxChars);
+  const texts = parts.map((part) => (typeof part === 'string' ? part : part.text));
+  const tail = footer.filter(Boolean).join('\n');
+  const join = () => [...texts.filter(Boolean), tail].filter(Boolean).join('\n');
+
+  const optional = parts
+    .flatMap((part, index) => (typeof part === 'string' || !part.text ? [] : [{ part, index }]))
+    .sort((a, b) => a.part.drop - b.part.drop);
+  for (const { part, index } of optional) {
+    const excess = join().length - maxChars;
+    if (excess <= 0) break;
+    const budget = part.text.length - excess;
+    texts[index] = budget >= MIN_BLOCK_CHARS ? shrinkBlock(part, budget) : TRIMMED_MARKER;
   }
-  const available = maxChars - marker.length;
-  // Preserve up to 4,500 chars of the tail (JSON Schema + task_id instructions) and the rest from the head.
-  const tailBudget = Math.min(4_500, Math.floor(available * 0.35));
-  const headBudget = available - tailBudget;
-  return `${prompt.slice(0, headBudget)}${marker}${prompt.slice(prompt.length - tailBudget)}`;
+
+  const full = join();
+  if (full.length <= maxChars) return full;
+  const marker = `\n\n... [prompt middle truncated to stay within ${maxChars} char limit] ...\n\n`;
+  const headBudget = Math.max(0, maxChars - marker.length - tail.length);
+  return `${texts.filter(Boolean).join('\n').slice(0, headBudget)}${marker}${tail}`;
 }

@@ -24,6 +24,15 @@ describe('integration results (U8, B21)', () => {
     const testFail = analyzeIntegrationRunOutput('failed', 1, 'FAIL src/foo.test.ts\nAssertionError: expected 1 to be 2');
     expect(testFail.failureKind).toBe('test_failure');
     expect(testFail.canRerunOutsideSandbox).toBe(false);
+
+    // Codex prints this warning inside any outer sandbox and keeps working: it does not explain a failure.
+    const warned = analyzeIntegrationRunOutput(
+      'failed',
+      1,
+      "ERROR codex_app_server: Codex's Linux sandbox uses bubblewrap and needs access to create user namespaces.\nFAIL src/foo.test.ts\nAssertionError: expected 1 to be 2",
+    );
+    expect(warned.failureKind).toBe('test_failure');
+    expect(warned.canRerunOutsideSandbox).toBe(false);
   });
 
   it('posts one stored result and one redacted chat report per integration run and requires explicit approval to bypass sandbox', async () => {

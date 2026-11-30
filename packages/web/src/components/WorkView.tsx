@@ -11,6 +11,8 @@ import {
 import { api } from '../lib/api.js';
 import { DependencyGraph } from './DependencyGraph.js';
 import { EmptyPanel, ErrorPanel, LoadingPanel } from './StateViews.js';
+import type { LiveTurn } from '../lib/liveTurn.js';
+import { RunLivePanels } from './LiveTurnPanel.js';
 import { WorkStage } from './WorkStage.js';
 import { TaskSteering } from './TaskSteering.js';
 import { Badge } from '@/components/ui/badge';
@@ -45,6 +47,7 @@ export function WorkView({
   project,
   sessionId,
   liveLogsByRunId,
+  liveTurnsByRunId,
   liveActivity,
   onGoToPlan,
   onGoToReview,
@@ -52,6 +55,7 @@ export function WorkView({
   project: ProjectSummary;
   sessionId?: string;
   liveLogsByRunId: Record<string, string[]>;
+  liveTurnsByRunId: Record<string, LiveTurn>;
   liveActivity: ActivityFeedItem[];
   onGoToPlan: () => void;
   onGoToReview: () => void;
@@ -131,6 +135,13 @@ export function WorkView({
     queryFn: () => api.getRunLog(project.id, inspectedRun!.id),
     enabled: Boolean(inspectedRun && inspectedRun.status !== 'running'),
   });
+
+  const handoffsQuery = useQuery({
+    queryKey: ['task-handoffs', project.id, inspectedRun?.taskId],
+    queryFn: () => api.listTaskHandoffs(project.id, inspectedRun!.taskId),
+    enabled: Boolean(inspectedRun?.taskId),
+  });
+  const taskHandoffs = handoffsQuery.data?.handoffs ?? [];
 
   const startQueueMutation = useMutation({
     mutationFn: () => api.startExecution(project.id, { sessionId, allowUnconfined }),
@@ -374,6 +385,13 @@ export function WorkView({
             providerStates={providerStates}
             activityFeed={combinedFeed}
             onSelectTask={handleStageSelectTask}
+          />
+
+          <RunLivePanels
+            runs={activeRuns}
+            turns={liveTurnsByRunId}
+            logs={liveLogsByRunId}
+            projectPath={project.path}
           />
 
           {/* Sub-view tabs: Tasks & live logs | Routing & queue | Dependency graph */}
@@ -761,6 +779,65 @@ export function WorkView({
                         }}
                       >
                         {inspectedRun.failureReason}
+                      </div>
+                    )}
+
+                    {inspectedRun.research && (
+                      <div
+                        data-testid="run-research-card"
+                        className="space-y-1.5 rounded-[6px] border p-3 text-xs"
+                        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-well)' }}
+                      >
+                        <div className="flex flex-wrap items-center gap-2 font-semibold">
+                          <span>{t('research.title')}</span>
+                          {inspectedRun.research.source === 'synthesized' && (
+                            <Badge>{t('research.synthesizedWarn')}</Badge>
+                          )}
+                        </div>
+                        <p>
+                          <span className="font-medium">{t('research.understanding')}: </span>
+                          {inspectedRun.research.understanding}
+                        </p>
+                        {inspectedRun.research.filesToChange.length > 0 && (
+                          <p className="font-mono-token text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                            {t('research.files')}: {inspectedRun.research.filesToChange.join(', ')}
+                          </p>
+                        )}
+                        {inspectedRun.research.edgeCases.length > 0 && (
+                          <div>
+                            <span className="font-medium">{t('research.edgeCases')}:</span>
+                            <ul className="mt-0.5 list-disc pl-4">
+                              {inspectedRun.research.edgeCases.map((ec, idx) => (
+                                <li key={idx}>{ec}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {taskHandoffs.length > 0 && (
+                      <div
+                        data-testid="task-handoff-card"
+                        className="space-y-2 rounded-[6px] border p-3 text-xs"
+                        style={{ borderColor: 'var(--border-subtle)', backgroundColor: 'var(--bg-well)' }}
+                      >
+                        <div className="font-semibold">
+                          {t('handoff.title')} ({taskHandoffs.length})
+                        </div>
+                        {taskHandoffs.slice(0, 2).map((h) => (
+                          <div key={h.id} className="space-y-0.5 border-t pt-1.5 first:border-t-0 first:pt-0" style={{ borderColor: 'var(--border-subtle)' }}>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Badge>{h.trigger}</Badge>
+                              <span className="font-mono-token text-[11px]" style={{ color: 'var(--text-secondary)' }}>
+                                {h.provider}{h.model ? ` · ${h.model}` : ''}
+                              </span>
+                            </div>
+                            <p><span className="font-medium">{t('handoff.done')}: </span>{h.whatDone}</p>
+                            <p><span className="font-medium">{t('handoff.left')}: </span>{h.whatLeft}</p>
+                            <p><span className="font-medium">{t('handoff.why')}: </span>{h.why}</p>
+                          </div>
+                        ))}
                       </div>
                     )}
 

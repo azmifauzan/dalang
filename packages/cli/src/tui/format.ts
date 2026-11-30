@@ -543,6 +543,19 @@ export function formatRoomMessage(msg: DiscussMessageDTO): FormattedRoomMessage 
     } else {
       lines.push(...rep.summary.split('\n'));
     }
+    if (rep.research) {
+      const warn = rep.research.source === 'synthesized' ? ' (synthesized)' : '';
+      lines.push(`  Research${warn}: ${rep.research.understanding}`);
+      if (rep.research.edgeCases.length > 0) {
+        lines.push(`  Edge cases: ${rep.research.edgeCases.slice(0, 3).join('; ')}`);
+      }
+    }
+    if (rep.capturedContextCount && rep.capturedContextCount > 0) {
+      lines.push(`  Context: saved ${rep.capturedContextCount} shared decision/finding(s) (view with /context)`);
+    }
+    if (rep.handoff) {
+      lines.push(`  Handoff [${rep.handoff.trigger}]: Done: ${rep.handoff.whatDone} · Left: ${rep.handoff.whatLeft}`);
+    }
     if (rep.diffStats && !rep.resultSummary) {
       lines.push(
         `  Diff: ${rep.diffStats.filesChanged} file(s), +${rep.diffStats.insertions} -${rep.diffStats.deletions}`,
