@@ -320,7 +320,7 @@ Each phase must be useful on its own before the next one starts.
 | v0.14.11 | Fewer fix rounds for medium and high tasks, no verify rerun by the reviewer, time split per run | A medium or high task's executor checks its work as the reviewer will, and every executor run logs where its time went | Released in v0.14.11. Starts P1 and P4. The first-review pass rate is not measured yet |
 | v0.14.12 | Background server, DALANG files kept out of user history, project check before merge, reference images and unchecked items, fixes for the terminal room and worktree setup | Closing any terminal stops nothing; no `.dalang/` file reaches the user's branch; the approved project check must pass before review | Released in v0.14.12. Closes B26 to B33. Needs live confirmation of the project check and references with real agents |
 | v0.15 | Reliability and parity: fatal provider errors fail fast, restart recovery, session protocol replay, waiting view, room and web parity, merge conflicts handled, structured questions, commands while busy, result summary, continue fixing after a failed review | B1, B6 to B8, B12, and B16 to B22 are closed with tests that failed before the fix, R1 follows the T3 Code design, and typecheck, tests, and build pass | Implemented, not released. Reviewed 30 Nov 2026; see the review under v0.15.1 |
-| v0.15.1 | Context between tasks: shared decisions and findings, research before editing for medium and high tasks, handoff notes when a task stops | Later tasks receive the earlier tasks' decisions; fewer fix rounds and file re-reads than the v0.15 baseline, measured with P4 | Implemented, not released. Works with live agents; one A/B run showed no fewer fix rounds or re-reads, so the done-when is not met |
+| v0.15.1 | Context between tasks: shared decisions and findings, research before editing for medium and high tasks, handoff notes when a task stops | Later tasks receive the earlier tasks' decisions; fewer fix rounds and file re-reads than the v0.15 baseline, measured with P4 | Implemented, not released. Works with live agents. The comparison with the v0.15 baseline moved to the evaluation after the v0.16 run (decided 30 Nov 2026) |
 | v0.16 | Speed: per-project events, output hub, paged history, block-wise streaming | Recordings show improvement over the baseline; render and payload budgets pass | Planned |
 | v0.17 | Agent tools: DALANG browser, browser evidence at the gate, per-project MCP allowlist | An executor tests a dev server in the browser on all three providers, and Gate 2 shows the evidence | Planned |
 | v0.18, v0.19 | Telegram bridge, then Slack bridge | See [the chat app plan](#v012-v013-v018-v019-terminal-room-auto-and-chat-apps) | Planned |
@@ -1142,6 +1142,37 @@ Not taken: agents registering themselves, claiming tasks, and locking files thro
 
 Done when: C1 to C3 are in place with tests, each executor prompt stays within a stated size limit, and a recorded run of comparable work shows fewer fix rounds or fewer re-reads per run than the v0.15 baseline, with the time split from P4.
 
+Decided 30 Nov 2026: the first two parts are met. The third, the comparison with the baseline, no longer holds back the release of v0.15 and v0.15.1. It becomes the evaluation below. Until then both ship as working, with their benefit not yet shown.
+
+##### Evaluation after the v0.16 run (decided 30 Nov 2026)
+
+**When.** After phase v0.16 has been run inside DALANG, using a build that has v0.15.1 (see "Running these phases from DALANG"), with `DALANG_RECORD_DIR` set.
+
+**How.** The same script for the baseline and for the new run: `node scripts/measure-run.mjs --session <id> [--session <id>]`. It reads the database read-only. Check it first with `--self-test`.
+
+- *Fix rounds per task:* fix runs divided by the tasks that reached a review.
+- *Re-reads per run:* reads of a file after its first read in the same executor or fix run. A read is a file tool call, or a file named by `cat`, `sed`, `head`, `tail`, `nl`, `rg`, `grep`, `awk`, or `less` itself. Writes, in-place edits, file listings, and files merely named by another program do not count. Another line range of the same file does count.
+
+**Baseline** (the v0.15 run, sessions `96f0cfd7` and `a4d42978`: 56 runs, 16 tasks, executors all Antigravity), measured 30 Nov 2026:
+
+| Measure | Baseline |
+| --- | --- |
+| Fix rounds per reviewed task | 13 / 15 = 0.87 |
+| Re-reads per executor run: mean, median, highest | 6.1, 4, 30 |
+| Re-reads as a share of all reads | 37.5% |
+| File reads per run, tool calls per run | 16.3, 21.7 |
+| First review passed | 3 of 15 reviewed tasks |
+| Executor time, review time | 251 min, 39 min |
+
+29 executor and fix runs are in the re-read figures; one run without any tool call is left out. The totals match B25, which was measured separately (56 runs, 16 tasks, 3 first reviews passed, 251 executor minutes). B25's "up to 23 re-reads" is the highest count from the file read tool alone; the 30 here adds shell reads.
+
+**Decision.**
+
+- If fix rounds per task **or** mean re-reads per run is lower than the baseline, C1 to C3 all stay.
+- If neither is lower, C2 is removed first. C1 and C3 are looked at again only on evidence that they do harm, for example a wrong decision carried into later tasks.
+
+**Limits on the comparison.** Re-reads depend on the CLI, so they are compared only between Antigravity runs (`rereadsByProvider` in the output); other CLIs are reported beside them. With fewer than 10 reviewed tasks, or fewer than 10 Antigravity executor runs for the re-read figure, that measure is inconclusive and the decision waits for the next phase. The result decides whether to keep the features; it does not show that they caused a change, since other things changed after the v0.15 run, such as the executor's self-check (P1).
+
 
 ##### Review against this plan (30 Nov 2026)
 
@@ -1204,7 +1235,7 @@ Kept, with the reason:
 | Hidden checks on the merged result | 8 of 8 | 8 of 8 |
 | Executor time, then review time | 431 s, 91 s | 444 s, 88 s |
 | Whole run | 597 s | 601 s |
-| Executor commands, then repeat reads of a file (counted from command text) | 38, 25 | 39, 15 |
+| File reads per executor run, then repeat reads per run (`scripts/measure-run.mjs`) | 8.25, 0 | 8.75, 1.0 |
 | Decisions and findings stored | 15 | 4 |
 | Largest executor prompt (limit 24,000 characters) | 11,292 | 8,276 |
 
@@ -1213,14 +1244,16 @@ Kept, with the reason:
 - C3: a fifth task in A was stopped after 35 seconds and continued. The stop left a note, the next prompt held it and the shared block, and the task passed its first review.
 - The hidden checks were first written for amounts in cents. Both variants had made the ledger take amount strings, which the task text allowed, so the checks were rewritten for that interface before scoring.
 
-What it shows: C1 to C3 work with real agents. It does **not** meet the v0.15.1 done-when: with no fix round in either variant there was none to save, and A re-read files more often, not less. One run of small tasks is too little to say that context hurts or helps. By the C2 rule (keep it only if it lowers fix rounds by more than it adds to run time), no benefit is shown yet, and no added time either; keeping or removing C2 is open.
+What it shows: C1 to C3 work with real agents. It does **not** meet the v0.15.1 done-when: these tasks do not compare with the v0.15 run, and with no fix round in either variant there was none to save. A re-read files less often than B, on four tasks and one run, which is too little to credit the context. By the C2 rule (keep it only if it lowers fix rounds by more than it adds to run time), no fewer fix rounds were shown, and no added time either.
+
+**Correction** (30 Nov 2026): the first version of this table gave 25 repeat reads for A and 15 for B, and said A re-read files more often. That count was wrong. It took any command that held a reading program and a file name, so writing the research note with a heredoc, which only A was asked to do, counted as reading the files named in it. The figures above come from `scripts/measure-run.mjs`.
 
 **Found in the live run, fixed after it** (not yet released): in Codex interactive sessions DALANG kept only the last model request of `thread/tokenUsage/updated` as the turn's usage (66 to 173 output tokens for runs of one to four minutes), and counted cached input twice. In a real two-turn thread, `total` counts the whole thread and `last` one request. A turn is now what `total` gained since just before its first request, with cached input apart; three tests with the recorded numbers failed on the earlier code. A live turn through the adapter then stored the same input and output as Codex's `total` (83 output tokens, where the earlier code would have kept 7). Token counts stored by earlier builds are not recalculated, so the token numbers of the A/B run above are too low; its other measures do not depend on them.
 
 Not verified:
 
 - P1: all 9 first reviews passed (5 in A, 4 in B), but these tasks were small. They do not compare with the v0.15 run, where 13 of 16 larger tasks failed their first review.
-- v0.15.1 done-when: needs larger work in which fix rounds happen, repeated several times.
+- v0.15.1 benefit: not shown yet; see the evaluation after the v0.16 run.
 - Live Claude Code or Antigravity executors, a live Lead turn, R6, and macOS and Windows.
 - `X-Hub-Signature-256` has no timestamp, so the same signed body can start a run again after 24 hours.
 

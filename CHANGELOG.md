@@ -39,7 +39,7 @@ Reliability and parity (v0.15), and context between tasks (v0.15.1). Database sc
 - Codex token counts and cost estimates in interactive sessions were far too low: only the last model request was kept, and cached input was counted twice. Numbers stored by earlier builds stay as they are.
 - A fatal-error rule for a Codex "user namespaces" line never matched real output, and the line is only a startup warning. The rule is gone, and an integration failure that prints it is no longer called a sandbox problem.
 
-**Checked:** typecheck, tests, and build; room commands in a Linux terminal; the web panels in headless Chrome; one A/B run of four small tasks with real Codex executors and Claude Code reviews. That run worked but showed no fewer fix rounds or file re-reads with context on. **Not checked:** live Claude Code or Antigravity executors, a live Lead turn, larger tasks, macOS, and Windows.
+**Checked:** typecheck, tests, and build; room commands in a Linux terminal; the web panels in headless Chrome; one A/B run of four small tasks with real Codex executors and Claude Code reviews. That run worked; neither variant needed a fix round, and it is too small to show a benefit from the context, which will be measured on a larger phase. **Not checked:** live Claude Code or Antigravity executors, a live Lead turn, larger tasks, macOS, and Windows.
 
 ## 0.14.12 (Independent terminals, project checks), 27 Nov
 
