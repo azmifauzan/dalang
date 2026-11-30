@@ -516,7 +516,10 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
         enableScheduler: false,
         wsHeartbeatIntervalMs: HEARTBEAT_MS,
       });
-      cleanups.push(server.close);
+      let serverClosed = false;
+      cleanups.push(async () => {
+        if (!serverClosed) await server.close();
+      });
       // Mark seeded run active after startup recovery so subscribing keeps the hub timer alive until logout.
       const markRunning = openDatabase(dbPath);
       markRunning.sqlite.prepare("UPDATE runs SET status = 'running' WHERE id = 'r-auth'").run();
@@ -565,6 +568,37 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
       server.events.emitEvent({ type: 'run.log', projectId: 'p-auth', taskId: 'task', runId: 'r-auth', line: 'after-logout' });
       await new Promise((r) => setTimeout(r, 150));
       expect(ws2Frames.join('')).not.toContain('after-logout');
+
+      // A revoked socket whose peer stalls the close handshake must still be terminated promptly on server shutdown.
+      const disableAuth = await app.inject({
+        method: 'PUT',
+        url: '/api/auth/settings',
+        headers: { cookie: String((await app.inject({ method: 'POST', url: '/api/auth/login', payload: { password } })).headers['set-cookie']).split(';')[0] },
+        payload: { enabled: false },
+      });
+      expect(disableAuth.statusCode).toBe(200);
+      await app.listen({ host: '127.0.0.1', port: 0 });
+      const addr = app.server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+      const silentRevoked = await connectSilentWebSocket(port);
+      cleanups.push(async () => {
+        silentRevoked.socket.destroy();
+      });
+      const reEnabled = await app.inject({
+        method: 'PUT',
+        url: '/api/auth/settings',
+        payload: { enabled: true, password },
+      });
+      expect(reEnabled.statusCode).toBe(200);
+      // Heartbeat stopped because openSockets is empty, yet silentRevoked ignores close frames.
+      expect(activeTimers.size).toBe(0);
+      serverClosed = true;
+      await Promise.race([
+        server.close(),
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('server.close() hung waiting on revoked WebSocket')), 2000),
+        ),
+      ]);
     } finally {
       globalThis.setInterval = origSetInterval;
       globalThis.clearInterval = origClearInterval;

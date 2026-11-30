@@ -388,6 +388,9 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     canAccess: () => boolean;
     cleanup: () => void;
   }>();
+  // Tracks all WebSocket connections until their 'close' event so shutdown can
+  // force-terminate sockets (including revoked ones) whose peers stall the close handshake.
+  const liveSockets = new Set<{ readyState: number; terminate: () => void }>();
   const ensureWsHeartbeat = () => {
     if (wsClosing || wsHeartbeatTimer || wsHeartbeatIntervalMs <= 0) return;
     wsHeartbeatTimer = setInterval(() => {
@@ -438,7 +441,9 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
   });
 
   app.get('/ws', { websocket: true }, (socket, req) => {
+    liveSockets.add(socket);
     if (wsClosing) {
+      socket.on('close', () => liveSockets.delete(socket));
       try {
         socket.close(1001);
       } catch {
@@ -574,7 +579,10 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     socket.on('pong', () => {
       entry.alive = true;
     });
-    socket.on('close', entry.cleanup);
+    socket.on('close', () => {
+      liveSockets.delete(socket);
+      entry.cleanup();
+    });
   });
 
   // Projects (F-01, F-02)
@@ -1305,8 +1313,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
       stopWsHeartbeat();
       await automationService.stop();
       await Promise.all([executionService.stopAll(), leadService.stopAllTurns()]);
-      const closingSockets = Array.from(openSockets);
-      for (const entry of closingSockets) {
+      for (const entry of Array.from(openSockets)) {
         entry.cleanup();
         try {
           entry.socket.close(1001);
@@ -1316,10 +1323,10 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
       }
       openSockets.clear();
       const forceTerminate = setTimeout(() => {
-        for (const entry of closingSockets) {
-          if (entry.socket.readyState !== 3) {
+        for (const ws of Array.from(liveSockets)) {
+          if (ws.readyState !== 3) {
             try {
-              entry.socket.terminate();
+              ws.terminate();
             } catch {
               // ignore
             }
@@ -1332,6 +1339,7 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
         await app.close();
       } finally {
         clearTimeout(forceTerminate);
+        liveSockets.clear();
       }
       conn.close();
     },
