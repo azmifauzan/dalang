@@ -323,6 +323,7 @@ Each phase must be useful on its own before the next one starts.
 | v0.15.1 | Context between tasks: shared decisions and findings, research before editing for medium and high tasks, handoff notes when a task stops | Later tasks receive the earlier tasks' decisions; fewer fix rounds and file re-reads than the v0.15 baseline, measured with P4 | Released in v0.15.1. Works with live agents. The comparison with the v0.15 baseline is the evaluation after the v0.16 run (decided 30 Nov 2026) |
 | v0.16 | Speed: per-project events, output hub, paged history, block-wise streaming | Recordings show improvement over the baseline; render and payload budgets pass | Planned |
 | v0.16.1 | Question queue and prompt answers: one queue in order of arrival, a response as soon as a decision is stored, no silently replaced question; and no idle timeout while an agent waits for its command, and a proposed project check that builds first | With two questions waiting while an integration check runs, the second can be answered, in the room and the web UI; an answer never applies to another question; a run is not stopped as idle while its command is running | Planned |
+| v0.16.2 | One executor with slots: each slot has its own provider and model, one can be marked for heavy tasks, slots back each other up; the three executors and the checker become `executor` | Three ready tasks run at once on three providers, a `high` task takes the marked slot, old names still resolve, and the upgrade keeps at least the same number of parallel tasks | Planned |
 | v0.17 | Agent tools: DALANG browser, browser evidence at the gate, per-project MCP allowlist | An executor tests a dev server in the browser on all three providers, and Gate 2 shows the evidence | Planned |
 | v0.18, v0.19 | Telegram bridge, then Slack bridge | See [the chat app plan](#v012-v013-v018-v019-terminal-room-auto-and-chat-apps) | Planned |
 
@@ -1304,6 +1305,36 @@ Decided with the user: questions are answered in the order they arrived. No kind
 Done when: B34 to B40 each have a test that fails before the fix; a run whose command prints nothing for longer than the idle limit finishes, and one with no open command and no output is still stopped; with two questions waiting while an integration check runs, the second can be answered in a room in a real terminal and in the web UI; an answer typed for one question is never applied to another; and typecheck, tests, and build pass. D2 and the parity rules of v0.15 apply.
 
 Not in this phase: changing which actions need approval, and answering several questions in one reply.
+
+#### v0.16.2: one executor with slots (planned 30 Nov 2026)
+
+Status: planned with the user on 30 Nov 2026, not started. Starts after v0.16.1, which changes the same room and web screens, and after the v0.16 run.
+
+Why: three executor profiles and a checker are too much to set up and follow, and the user wants parallel tasks to run on different providers. Today they cannot: the routing rules pick one profile from a task's role and complexity, and a backup is used only when the primary provider cannot be used, not when its slots are full. In the v0.16 run, three tasks that ran at once all used the same profile and provider. The checker checks nothing: the reviewer runs verify and review (see Decisions), and in the code the checker is only the profile that `qa` tasks are routed to. In the user's database it had run 0 of 120 runs.
+
+Decided with the user:
+
+- One agent, `executor`, replaces `executor-light`, `executor-medium`, `executor-heavy`, and `checker`. With `lead` and `reviewer` that makes three roles. This replaces the profile names of U6.
+- The executor has a list of slots. Each slot has its own provider, model, effort, and account folder, so parallel tasks can run on different providers.
+- A slot can be marked "for heavy tasks".
+
+| Order | Item | Scope |
+| --- | --- | --- |
+| 1 | E1 | The executor and its slots. One slot runs one task at a time, so the number of slots is the number of tasks that can run at once. Slots that use the same account share its quota and cooldown. Permission mode, time limits, the idle limit (Q9), and the role prompt belong to the executor, not to a slot. The review round limit stays with the reviewer, where it is read today |
+| 2 | E2 | Choosing a slot: a ready task takes a free slot, in list order. A slot whose provider cannot be used (quota, cooldown, signed out, blocked) is skipped. A `high` task takes a free slot marked for heavy tasks first, and any free slot when no marked one is free or usable; other tasks take unmarked slots first. With no mark, all slots are equal. A slot is skipped for a task that needs something its CLI cannot do, for example attached images on a CLI that does not take them. A slot whose CLI cannot delegate still takes tasks, without the delegation tools, as today |
+| 3 | E3 | Slots are each other's backup, so the executor has no backup setting. When a run fails for a provider reason, the task moves to another usable slot, a different provider first, with the handoff notes (C3). When no other slot is usable, the task waits or stops with the reason, as today |
+| 4 | E4 | A fix round and a continued task stay on the slot that did the work, so its CLI session goes on, and wait for it when it is busy. They move only when that slot cannot be used or no longer exists, in a new session with the handoff notes |
+| 5 | E5 | What the user sees: each run is named by its slot and provider, for example "executor #2 · Antigravity", in the room, the web UI, reports, and statistics. A plan to approve says that any free slot takes a task, in place of one model per task. The user can still pin a task to a slot |
+| 6 | E6 | Routing rules for `engineer` and `qa` tasks go away; complexity keeps its other effects (research before editing, the executor's own check, light review). `qa` stays a label on a task. The reviewer is chosen as today, on a different provider from the slot that did the work where one is usable. The reviewer choice that falls back to the `qa` rule must still find the reviewer without it |
+| 7 | E7 | Old names keep working: `executor-light`, `executor-medium`, `executor-heavy`, `checker`, `coder-small`, `coder-medium`, `coder-heavy`, and `qa` resolve to the executor in mentions, saved plans, task pins, automations, MCP calls, and `delegate_task`. Profiles the user added stay and can be pinned to a task |
+| 8 | E8 | Upgrade (schema change): slots are made from the user's three executor profiles, with at least as many slots as the highest parallel limit among them, so no fewer tasks run at once than before. Distinct provider, model, effort, and account settings become separate slots, the settings of `executor-heavy` are marked for heavy tasks, and repeats of the medium settings fill the rest. Past runs, reviews, and statistics keep the old names. The user is shown the resulting slots once and can change them before the next run. Runs are not moved during an upgrade: it happens when no run is active |
+| 9 | E9 | Room and web parity (D3): slots are added, edited, reordered, marked, and removed in `/config` and `/profile` and in Config, and the setup wizard asks for executor slots in place of three executors and a checker. The user guide, the provider guide, and the troubleshooting guide follow |
+
+Accepted trade-off: a model is no longer chosen by how hard a task is, apart from the mark for heavy tasks, so a light task can run on a strong model and the other way round, and which model takes a task depends on which slot is free.
+
+Done when: with three slots on three providers, three ready tasks run at once, one on each; a `high` task takes the marked slot when it is free; a quota failure on one slot moves its task to another with its handoff notes; a fix round returns to the same slot; every old name in E7 still resolves; a copy of a real database from the released version before this one upgrades with at least the same number of parallel tasks, and its past runs keep their names; room and web parity tests pass; and typecheck, tests, and build pass.
+
+Open, to settle before the run: which settings of `executor-medium`, `executor-heavy`, and `checker` the single role prompt and time limits take (proposed: those of `executor-medium`), and whether the upgrade turns old backup settings into extra slots (proposed: no, it lists them for the user to add).
 
 #### v0.17: agent tools
 
