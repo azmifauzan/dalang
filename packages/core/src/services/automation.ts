@@ -1,6 +1,6 @@
 import { findProfileByRef } from '@dalang/shared';
 import crypto from 'node:crypto';
-import { and, desc, eq } from 'drizzle-orm';
+import { and, desc, eq, lte } from 'drizzle-orm';
 import type {
   AutomationDTO,
   AutomationKind,
@@ -123,8 +123,6 @@ export class AutomationService {
   private timer: NodeJS.Timeout | null = null;
   private tickInFlight: Promise<void> | null = null;
   private readonly activeWatchers = new Map<string, Promise<AutomationRunDTO>>();
-  /** Signatures of deliveries that started a run, with the time they may be forgotten. */
-  private readonly seenSignatures = new Map<string, number>();
   /** Refcount of in-flight webhook triggers per `<automationId>:<signature>` so concurrent no-ID replays are refused. */
   private readonly inFlightSignatureCounts = new Map<string, number>();
   /** In-flight webhook deliveries keyed by `<automationId>:<deliveryId>` so parallel calls coalesce. */
@@ -433,18 +431,34 @@ export class AutomationService {
     this.events?.emitEvent({ type: 'automation.updated', projectId: row.projectId, automationId: id });
   }
 
+  /** Whether a request with this signature was already accepted and is still inside its replay window. */
+  private isSignatureUsed(automationId: string, signatureKey: string, nowIso: string): boolean {
+    const record = this.db
+      .select({ expiresAt: webhookDeliveries.expiresAt })
+      .from(webhookDeliveries)
+      .where(and(eq(webhookDeliveries.automationId, automationId), eq(webhookDeliveries.deliveryId, signatureKey)))
+      .get();
+    return Boolean(record?.expiresAt && record.expiresAt > nowIso);
+  }
+
+  /** Kept in the database, so a restart does not make a captured request usable again. */
+  private rememberSignature(automationId: string, signatureKey: string, forgetAt: number, nowIso: string): void {
+    const expiresAt = new Date(forgetAt).toISOString();
+    this.db.delete(webhookDeliveries).where(lte(webhookDeliveries.expiresAt, nowIso)).run();
+    this.db
+      .insert(webhookDeliveries)
+      .values({ automationId, deliveryId: signatureKey, automationRunId: null, receivedAt: nowIso, expiresAt })
+      .onConflictDoNothing()
+      .run();
+  }
+
   private async withReservedSignature<T>(
     replayKey: string,
-    forgetAt: number,
-    fn: () => Promise<{ result: T; recordSignature: boolean }>,
+    fn: () => Promise<T>,
   ): Promise<T> {
     this.inFlightSignatureCounts.set(replayKey, (this.inFlightSignatureCounts.get(replayKey) ?? 0) + 1);
     try {
-      const { result, recordSignature } = await fn();
-      if (recordSignature) {
-        this.seenSignatures.set(replayKey, Math.max(this.seenSignatures.get(replayKey) ?? 0, forgetAt));
-      }
-      return result;
+      return await fn();
     } finally {
       const remaining = (this.inFlightSignatureCounts.get(replayKey) ?? 1) - 1;
       if (remaining <= 0) this.inFlightSignatureCounts.delete(replayKey);
@@ -519,64 +533,59 @@ export class AutomationService {
     if (!row.enabled) {
       throw Object.assign(new Error('Webhook automation is disabled.'), { statusCode: 409 });
     }
-    for (const [sig, until] of this.seenSignatures) if (until <= nowMs) this.seenSignatures.delete(sig);
-    const replayKey = `${row.id}:${header!.trim().toLowerCase()}`;
+    const nowIso = now.toISOString();
+    // A line break cannot occur in a header value, so no delivery ID can collide with this key.
+    const signatureKey = `signature\n${header!.trim().toLowerCase()}`;
+    const replayKey = `${row.id}:${signatureKey}`;
     const deliveryId = meta.deliveryId?.trim() || null;
     const payloadText = Buffer.isBuffer(rawBody) ? rawBody.toString('utf8') : rawBody;
     const detail = deliveryId ? `delivery:${deliveryId}` : meta.event ? `event:${meta.event}` : undefined;
+    const alreadyReceived = () =>
+      Object.assign(new Error('This webhook delivery was already received.'), { statusCode: 409 });
+    const remember = () => this.rememberSignature(row.id, signatureKey, forgetAt, nowIso);
 
-    if (!deliveryId) {
-      if (this.seenSignatures.has(replayKey) || (this.inFlightSignatureCounts.get(replayKey) ?? 0) > 0) {
-        throw Object.assign(new Error('This webhook delivery was already received.'), { statusCode: 409 });
+    // The delivery ID is not part of the signed message. It may only point a repeat at the run it
+    // already started; starting a run takes a signature that has not been used.
+    const deliveryKey = deliveryId ? `${row.id}:${deliveryId}` : null;
+    if (deliveryId) {
+      const inFlight = this.inFlightDeliveries.get(deliveryKey!);
+      if (inFlight) {
+        const outcome = await inFlight;
+        // A run that failed to start drops its delivery record.
+        if (this.findRecordedDelivery(row.id, deliveryId).deliveryExists) remember();
+        return outcome;
       }
-      return this.withReservedSignature(replayKey, forgetAt, async () => {
-        const { run } = await this.triggerAutomationInternal(row.id, 'webhook', {
-          event: meta.event,
-          payload: payloadText,
-          detail,
-          now,
-        });
-        return {
-          result: { automation: this.getAutomation(row.id), run },
-          // A delivery that was skipped or failed to start may be sent again.
-          recordSignature: run.status === 'running',
-        };
-      });
-    }
-
-    const deliveryKey = `${row.id}:${deliveryId}`;
-    const inFlight = this.inFlightDeliveries.get(deliveryKey);
-    if (inFlight) {
-      return inFlight;
-    }
-
-    const existing = this.findRecordedDelivery(row.id, deliveryId);
-    if (existing.deliveryExists) {
-      if (existing.run) {
+      const existing = this.findRecordedDelivery(row.id, deliveryId);
+      if (existing.deliveryExists) {
+        if (!existing.run) throw alreadyReceived();
+        remember();
         return { automation: this.getAutomation(row.id), run: existing.run };
       }
-      throw Object.assign(new Error('This webhook delivery was already received.'), { statusCode: 409 });
     }
 
-    const pending = this.withReservedSignature(replayKey, forgetAt, async () => {
-      const outcome = await this.triggerAutomationInternal(row.id, 'webhook', {
+    if (this.isSignatureUsed(row.id, signatureKey, nowIso) || (this.inFlightSignatureCounts.get(replayKey) ?? 0) > 0) {
+      throw alreadyReceived();
+    }
+
+    const pending = this.withReservedSignature(replayKey, async () => {
+      const { run, startFailed } = await this.triggerAutomationInternal(row.id, 'webhook', {
         event: meta.event,
         payload: payloadText,
         detail,
-        deliveryId,
+        ...(deliveryId ? { deliveryId } : {}),
         now,
       });
-      return {
-        result: { automation: this.getAutomation(row.id), run: outcome.run },
-        recordSignature: outcome.created && outcome.run.status === 'running',
-      };
+      // A run that never started may be sent again. Its status right now does not tell: it can
+      // read as failed for a moment while the task is still being picked up.
+      if (!startFailed) remember();
+      return { automation: this.getAutomation(row.id), run };
     }).finally(() => {
-      if (this.inFlightDeliveries.get(deliveryKey) === pending) {
+      if (deliveryKey && this.inFlightDeliveries.get(deliveryKey) === pending) {
         this.inFlightDeliveries.delete(deliveryKey);
       }
     });
 
-    this.inFlightDeliveries.set(deliveryKey, pending);
+    if (deliveryKey) this.inFlightDeliveries.set(deliveryKey, pending);
     return pending;
   }
 
@@ -604,7 +613,7 @@ export class AutomationService {
       deliveryId?: string;
       now?: Date;
     } = {},
-  ): Promise<{ run: AutomationRunDTO; created: boolean }> {
+  ): Promise<{ run: AutomationRunDTO; created: boolean; startFailed?: boolean }> {
     const row = this.db.select().from(automations).where(eq(automations.id, automationId)).get();
     if (!row) {
       throw Object.assign(new Error(`Automation not found: ${automationId}`), { statusCode: 404 });
@@ -790,6 +799,7 @@ export class AutomationService {
           this.db.select().from(automationRuns).where(eq(automationRuns.id, runId)).get()!,
         ),
         created: true,
+        startFailed: true,
       };
     }
 

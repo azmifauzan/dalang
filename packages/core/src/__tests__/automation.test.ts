@@ -529,7 +529,21 @@ describe('v0.11 AutomationService (schedules & webhooks)', () => {
       expect(redelivAfterRestart.run.id).toBe(res1.run.id);
       expect(h.promptsSeen).toHaveLength(1);
 
-      const distinctIdRes = await restarted.handleWebhook(hookA.webhookToken!, body, { hub: hubSig }, { event: 'push', deliveryId: 'deliv-distinct-2' });
+      // The delivery ID is not signed: a captured request must not start another run under a new one,
+      // also after a restart. That covers every signature already accepted, including a coalesced one.
+      for (const captured of [{ hub: hubSig }, { dalang: dalangSig1, timestamp: ts1 }, { dalang: dalangSig2, timestamp: ts2 }]) {
+        await expect(
+          new AutomationService(h.conn.db, h.leadService, h.executionService).handleWebhook(
+            hookA.webhookToken!, body, captured, { event: 'push', deliveryId: 'deliv-forged' },
+          ),
+        ).rejects.toThrow(/already received/);
+      }
+      await expect(restarted.handleWebhook(hookA.webhookToken!, body, { hub: hubSig })).rejects.toThrow(/already received/);
+      expect(h.promptsSeen).toHaveLength(1);
+
+      const distinctBody = Buffer.from(JSON.stringify({ ref: 'refs/heads/main', n: 3 }), 'utf8');
+      const distinctSig = computeWebhookSignature(hookA.webhookSecret!, distinctBody);
+      const distinctIdRes = await restarted.handleWebhook(hookA.webhookToken!, distinctBody, { hub: distinctSig }, { event: 'push', deliveryId: 'deliv-distinct-2' });
       expect(distinctIdRes.run.id).not.toBe(res1.run.id);
       expect((await restarted.waitForRun(distinctIdRes.run.id))?.status).toBe('completed');
 
