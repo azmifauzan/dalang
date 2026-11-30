@@ -353,6 +353,8 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
     'plan.updated',
     'review.finished',
     'integration.finished',
+  ]);
+  const AUTOMATION_LIST_EVENTS = new Set([
     'automation.updated',
     'automation.triggered',
     'automation.finished',
@@ -360,7 +362,6 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
   const outputHub = new RunOutputHub();
   const stopOutputHub = events.onEvent((event) => {
     if (event.type === 'run.log') outputHub.append(event);
-    if (event.type === 'run.finished') outputHub.finishRun(event.runId);
   });
   const projectExists = conn.sqlite.prepare('SELECT 1 FROM projects WHERE id = ?');
   const runExists = conn.sqlite.prepare('SELECT status FROM runs WHERE id = ? AND project_id = ?');
@@ -501,9 +502,31 @@ export async function createDalangServer(options: CreateServerOptions = {}): Pro
       }
       if (event.type === 'run.log') return;
       if ('projectId' in event && event.projectId !== projectId) {
-        if (PROJECT_LIST_EVENTS.has(event.type) && socket.readyState === socket.OPEN) {
-          socket.send(JSON.stringify({ type: 'projects.updated' }));
+        if (socket.readyState === socket.OPEN) {
+          if (AUTOMATION_LIST_EVENTS.has(event.type)) {
+            socket.send(JSON.stringify({ type: 'automations.updated' }));
+          } else if (PROJECT_LIST_EVENTS.has(event.type)) {
+            socket.send(JSON.stringify({ type: 'projects.updated' }));
+          }
         }
+        return;
+      }
+      if (event.type === 'run.finished' && outputHub.hasSubscription(sink, event.runId)) {
+        outputHub.finishRun(event.runId, sink, () => {
+          if (cleaned) return;
+          if (!auth.canAccess(req)) {
+            entry.cleanup();
+            try {
+              socket.close(4401);
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          if (socket.readyState === socket.OPEN) {
+            socket.send(JSON.stringify(event));
+          }
+        });
         return;
       }
       if (socket.readyState === socket.OPEN) {

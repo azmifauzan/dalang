@@ -3,7 +3,7 @@ import type { DalangEvent } from '@dalang/core';
 type Log = Extract<DalangEvent, { type: 'run.log' }>;
 type Sink = { bufferedAmount: number; send: (data: string) => void };
 type Tail = { events: Log[]; first: number; next: number; bytes: number };
-type Subscription = { cursor: number; finishing: boolean };
+type Subscription = { cursor: number; finishing: boolean; onFinished?: () => void };
 
 const MAX_BYTES = 64 * 1024;
 const MAX_LINES = 300;
@@ -29,6 +29,7 @@ export class RunOutputHub {
   private tails = new Map<string, Tail>();
   private subscribers = new Map<Sink, Map<string, Subscription>>();
   private timer: ReturnType<typeof setInterval> | undefined;
+  private seqFloor = 0;
 
   private stopTimerIfIdle(): void {
     if (this.subscribers.size === 0 && this.timer) {
@@ -45,13 +46,20 @@ export class RunOutputHub {
     this.stopTimerIfIdle();
   }
 
+  hasSubscription(sink: Sink, runId: string): boolean {
+    return this.subscribers.get(sink)?.has(runId) ?? false;
+  }
+
   append(event: Log): void {
     let tail = this.tails.get(event.runId);
     if (!tail) {
-      tail = { events: [], first: 0, next: 0, bytes: 0 };
+      // Seed new tails from seqFloor so re-created tails after eviction keep monotonic startSeq.
+      tail = { events: [], first: this.seqFloor, next: this.seqFloor, bytes: 0 };
       this.tails.set(event.runId, tail);
       if (this.tails.size > MAX_RUNS) {
         const oldest = this.tails.keys().next().value!;
+        const evicted = this.tails.get(oldest)!;
+        this.seqFloor = Math.max(this.seqFloor, evicted.next);
         this.tails.delete(oldest);
         for (const runs of this.subscribers.values()) {
           const sub = runs.get(oldest);
@@ -79,6 +87,7 @@ export class RunOutputHub {
       runs.set(runId, { cursor: -1, finishing: false });
     } else {
       existing.finishing = false;
+      existing.onFinished = undefined;
     }
     if (!this.timer) {
       this.timer = setInterval(() => this.flush(), 100);
@@ -86,15 +95,26 @@ export class RunOutputHub {
     }
   }
 
-  finishRun(runId: string, sink?: Sink): void {
-    const entries: Array<[Sink, Map<string, Subscription>]> = sink
-      ? (this.subscribers.has(sink) ? [[sink, this.subscribers.get(sink)!]] : [])
-      : Array.from(this.subscribers.entries());
-    for (const [, runs] of entries) {
-      const sub = runs.get(runId);
-      if (sub) sub.finishing = true;
+  finishRun(runId: string, sink?: Sink, onFinished?: () => void): void {
+    if (sink) {
+      const sub = this.subscribers.get(sink)?.get(runId);
+      if (!sub) {
+        onFinished?.();
+        return;
+      }
+      sub.finishing = true;
+      if (onFinished) sub.onFinished = onFinished;
+      this.flush({ sink, runId });
+      return;
     }
-    this.flush(sink ? { sink, runId } : { runId });
+    for (const [, runs] of Array.from(this.subscribers.entries())) {
+      const sub = runs.get(runId);
+      if (sub) {
+        sub.finishing = true;
+        if (onFinished) sub.onFinished = onFinished;
+      }
+    }
+    this.flush({ runId });
   }
 
   unsubscribe(sink: Sink, runId?: string): void {
@@ -107,15 +127,15 @@ export class RunOutputHub {
     }
     const sub = runs.get(runId);
     if (!sub) return;
-    const tail = this.tails.get(runId);
-    // Keep a finishing subscription with unsent tail alive until backpressure drains.
-    if (sub.finishing && tail && sub.cursor < tail.next) return;
+    const onFinished = sub.onFinished;
     this.removeRunSubscription(sink, runId);
+    onFinished?.();
   }
 
   clear(): void {
     this.subscribers.clear();
     this.tails.clear();
+    this.seqFloor = 0;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = undefined;
@@ -135,7 +155,11 @@ export class RunOutputHub {
         if (!this.subscribers.has(sink)) break;
         const tail = this.tails.get(runId);
         if (!tail || sub.cursor >= tail.next) {
-          if (sub.finishing) this.removeRunSubscription(sink, runId);
+          if (sub.finishing) {
+            const onFinished = sub.onFinished;
+            this.removeRunSubscription(sink, runId);
+            onFinished?.();
+          }
           continue;
         }
         if (sink.bufferedAmount > MAX_BUFFERED) break;
@@ -143,7 +167,11 @@ export class RunOutputHub {
         const offset = Math.max(0, sub.cursor - tail.first);
         const events = tail.events.slice(offset);
         if (events.length === 0) {
-          if (sub.finishing) this.removeRunSubscription(sink, runId);
+          if (sub.finishing) {
+            const onFinished = sub.onFinished;
+            this.removeRunSubscription(sink, runId);
+            onFinished?.();
+          }
           continue;
         }
         const first = events[0]!;
@@ -161,7 +189,11 @@ export class RunOutputHub {
           }));
           if (!this.subscribers.has(sink)) break;
           sub.cursor = tail.next;
-          if (sub.finishing) this.removeRunSubscription(sink, runId);
+          if (sub.finishing) {
+            const onFinished = sub.onFinished;
+            this.removeRunSubscription(sink, runId);
+            onFinished?.();
+          }
         } catch {
           this.unsubscribe(sink);
           break;

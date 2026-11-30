@@ -321,6 +321,11 @@ describe('WebSocket heartbeat and reconnect (R7)', () => {
     server.events.emitEvent({ type: 'sessions.updated', projectId: 'p1', sessionId: 's1' });
     await waitFor(() => framesB.length > framesBBeforeP1Session);
     expect(JSON.parse(framesB.at(-1)!)).toEqual({ type: 'projects.updated' });
+    // Another project's automation event notifies global automation views with a log-free automations.updated frame only.
+    const framesBBeforeP1Auto = framesB.length;
+    server.events.emitEvent({ type: 'automation.triggered', projectId: 'p1', automationId: 'a1', automationRunId: 'ar1', triggerSource: 'schedule' });
+    await waitFor(() => framesB.length > framesBBeforeP1Auto);
+    expect(JSON.parse(framesB.at(-1)!)).toEqual({ type: 'automations.updated' });
     // Subscribing to a valid run in the subscribed project delivers only that run's log.
     send(a, { type: 'run.subscribe', runId: 'r1' });
     send(b, { type: 'run.subscribe', runId: 'r2' });

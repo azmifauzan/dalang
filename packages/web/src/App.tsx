@@ -554,6 +554,7 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
 
     const reloadActiveState = () => {
       resetTransientLiveState();
+      runLastActivitySeqRef.current = {};
       void qc.invalidateQueries({ queryKey: ['providers-status'] });
       void qc.invalidateQueries({ queryKey: ['statistics'] });
       void qc.invalidateQueries({ queryKey: ['automations'] });
@@ -830,6 +831,10 @@ function AppShell({ authEnabled }: { authEnabled: boolean }) {
               qc.invalidateQueries({ queryKey: ['run-log', msg.projectId, msg.runId] });
             }
           } else if (msg.type === 'projects.updated') {
+            qc.invalidateQueries({ queryKey: ['projects'] });
+          } else if (msg.type === 'automations.updated') {
+            qc.invalidateQueries({ queryKey: ['automations'] });
+            qc.invalidateQueries({ queryKey: ['automation-runs'] });
             qc.invalidateQueries({ queryKey: ['projects'] });
           } else if (msg.type === 'provider.updated') {
             qc.invalidateQueries({ queryKey: ['providers-status'] });

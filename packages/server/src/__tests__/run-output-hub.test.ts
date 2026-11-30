@@ -38,40 +38,68 @@ describe('run output hub', () => {
     expect(frames).toHaveLength(3);
   });
 
-  it('delivers the final tail to a lagging subscriber even after run.finished and client run.unsubscribe', () => {
+  it('defers run completion until a lagging subscriber drains, while explicit unsubscribe removes immediately', () => {
     vi.useFakeTimers();
     const hub = new RunOutputHub();
+    const order: string[] = [];
     const frames: string[] = [];
-    const sink = { bufferedAmount: 300_000, send: (frame: string) => frames.push(frame) };
+    const sink = {
+      bufferedAmount: 300_000,
+      send: (frame: string) => {
+        order.push('output');
+        frames.push(frame);
+      },
+    };
     hub.subscribe(sink, 'run');
     const append = (line: string) => hub.append({ type: 'run.log', projectId: 'p', taskId: 't', runId: 'run', line });
     for (let i = 0; i < 350; i++) append(`line-${i}`);
     append('final-error-line');
 
-    // Run finishes while socket is still over the bufferedAmount limit, and client immediately sends run.unsubscribe.
-    hub.finishRun('run');
-    hub.unsubscribe(sink, 'run');
+    // Run finishes while socket is over bufferedAmount: onFinished is deferred so client does not unsubscribe prematurely.
+    hub.finishRun('run', sink, () => order.push('finished'));
     expect(frames).toHaveLength(0);
+    expect(order).toEqual([]);
     expect(vi.getTimerCount()).toBe(1);
 
-    // Once backpressure drains, the next tick delivers the bounded final tail and then releases the subscription/timer.
+    // Once backpressure drains, the next tick delivers the bounded final tail, releases subscription/timer, and then fires onFinished.
     sink.bufferedAmount = 0;
     vi.advanceTimersByTime(100);
     expect(frames).toHaveLength(1);
+    expect(order).toEqual(['output', 'finished']);
     const payload = JSON.parse(frames[0]!) as { reset: boolean; startSeq: number; lines: string[] };
     expect(payload.reset).toBe(true);
     expect(payload.lines).toHaveLength(300);
     expect(payload.lines.at(-1)).toBe('final-error-line');
     expect(vi.getTimerCount()).toBe(0);
 
-    // Full sink unsubscribe (e.g. project switch or socket close) still cancels a pending finishing flush immediately.
+    // Explicit run.unsubscribe removes the subscription immediately, stops the timer, and delivers zero log frames even after drain.
+    const unsubFrames: string[] = [];
+    let unsubFinished = 0;
+    const unsubSink = { bufferedAmount: 300_000, send: (frame: string) => unsubFrames.push(frame) };
+    hub.subscribe(unsubSink, 'run-unsub');
+    hub.append({ type: 'run.log', projectId: 'p', taskId: 't', runId: 'run-unsub', line: 'must-not-deliver' });
+    hub.finishRun('run-unsub', unsubSink, () => {
+      unsubFinished += 1;
+    });
+    hub.unsubscribe(unsubSink, 'run-unsub');
+    expect(vi.getTimerCount()).toBe(0);
+    expect(unsubFinished).toBe(1);
+    unsubSink.bufferedAmount = 0;
+    vi.advanceTimersByTime(100);
+    expect(unsubFrames).toHaveLength(0);
+
+    // Full sink unsubscribe (e.g. project switch or socket close) cancels both pending logs and deferred completion immediately.
     const otherFrames: string[] = [];
+    let otherFinished = 0;
     const otherSink = { bufferedAmount: 300_000, send: (frame: string) => otherFrames.push(frame) };
     hub.subscribe(otherSink, 'run-2');
     hub.append({ type: 'run.log', projectId: 'p', taskId: 't', runId: 'run-2', line: 'secret-old-project' });
-    hub.finishRun('run-2');
+    hub.finishRun('run-2', otherSink, () => {
+      otherFinished += 1;
+    });
     hub.unsubscribe(otherSink);
     expect(vi.getTimerCount()).toBe(0);
+    expect(otherFinished).toBe(0);
     otherSink.bufferedAmount = 0;
     vi.advanceTimersByTime(100);
     expect(otherFrames).toHaveLength(0);
@@ -113,19 +141,27 @@ describe('run output hub', () => {
     expect(vi.getTimerCount()).toBe(0);
   });
 
-  it('resets a subscriber if its retained run is evicted', () => {
+  it('resets a subscriber with monotonic startSeq if its retained run is evicted', () => {
     vi.useFakeTimers();
     const hub = new RunOutputHub();
     const frames: string[] = [];
     const sink = { bufferedAmount: 0, send: (frame: string) => frames.push(frame) };
     hub.subscribe(sink, 'first');
     const append = (runId: string, line: string) => hub.append({ type: 'run.log', projectId: 'p', taskId: 't', runId, line });
-    append('first', 'old');
+    append('first', 'old-0');
+    append('first', 'old-1');
+    append('first', 'old-2');
     vi.advanceTimersByTime(100);
+    const firstBatch = JSON.parse(frames[0]!) as { startSeq: number; lines: string[] };
+    const highestBeforeEvict = firstBatch.startSeq + firstBatch.lines.length - 1;
+    expect(highestBeforeEvict).toBe(2);
+
     for (let i = 0; i < 100; i++) append(`other-${i}`, 'noise');
     append('first', 'new');
     vi.advanceTimersByTime(100);
-    expect(JSON.parse(frames[1]!)).toMatchObject({ reset: true, startSeq: 0, lines: ['new'] });
+    const afterEvict = JSON.parse(frames[1]!) as { reset: boolean; startSeq: number; lines: string[] };
+    expect(afterEvict).toMatchObject({ reset: true, lines: ['new'] });
+    expect(afterEvict.startSeq).toBeGreaterThan(highestBeforeEvict);
     hub.unsubscribe(sink);
     expect(vi.getTimerCount()).toBe(0);
   });
